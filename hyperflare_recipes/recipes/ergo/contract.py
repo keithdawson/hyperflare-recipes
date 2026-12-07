@@ -113,6 +113,7 @@ def elastic_expert_cache_contract(weights, *, validate_vmm_alignment: bool = Tru
 
 def register_elastic_expert_buffers(buffers: dict, weights) -> None:
     """Register per-layer TFQ5 (single-tensor) or EXLR8 (dual-tensor) elastic LRU execution buffers."""
+    import torch
     from .exlr8_loader import Exlr8RoutedExpertsWeights
     from .tfq5_weights import Tfq5Ep2Tp4RoutedExpertsWeights, Tfq5Ep8RoutedExpertsWeights, Tfq5RoutedExpertsWeights
     from .weights import MoEFeedForwardWeights
@@ -157,6 +158,25 @@ def register_elastic_expert_buffers(buffers: dict, weights) -> None:
             if name in buffers:
                 raise ValueError(f"Duplicate elastic execution buffer {name!r}")
             buffers[name] = tensor
+        # Optional Improvement 3 buffers allowing runtime pin-file hot-reload without re-export.
+        # C0: export int16 freq_table via uint8 view so Helios execution_manifest accepts it on all builds.
+        for opt_field, opt_attr in (("pinned_mask", "pinned_mask"), ("freq_table", "freq_table")):
+            opt_tensor = getattr(ex, opt_attr, None)
+            if opt_tensor is not None:
+                opt_name = f"{prefix}.{opt_field}"
+                if opt_name not in buffers:
+                    buffers[opt_name] = (
+                        opt_tensor.view(torch.uint8)
+                        if opt_field == "freq_table" and opt_tensor.dtype == torch.int16
+                        else opt_tensor
+                    )
+    # Optional global Ergo hybrid CPU-MoE / route-logging device tables.
+    route_log_table = getattr(weights, "route_log_table", None)
+    if route_log_table is not None and "ergo.route_log_counts" not in buffers:
+        buffers["ergo.route_log_counts"] = route_log_table
+    sensitivity_table = getattr(weights, "sensitivity_table", None)
+    if sensitivity_table is not None and "ergo.cpu_moe_sensitivity" not in buffers:
+        buffers["ergo.cpu_moe_sensitivity"] = sensitivity_table
 
 
 def prepare(signatures, buffers, pool, *, vocabulary, drafting: bool = False, elastic_expert_cache=None):

@@ -31,6 +31,8 @@ from .config import ModelConfig
 from .exlr8_loader import (
     Exlr8RoutedExpertsWeights,
     Exlr8SharedExpertWeights,
+    load_ergo_pin_file,
+    load_ergo_sensitivity_table,
     load_exl3_mcg_layer_experts,
     load_exlr8_dense_layer_tensors,
     load_exlr8_layer_experts,
@@ -140,10 +142,27 @@ class ModelWeights:
     ep8_stage_buf: torch.Tensor | None = None
     vram_cache_pool: object | None = None
     elastic_min_slots: int | None = None
+    cpu_mailbox_region: object | None = None
+    cpu_mailbox: torch.Tensor | None = None
+    cpu_hot_masks_region: object | None = None
+    cpu_hot_masks: torch.Tensor | None = None
+    cpu_seq_dev: torch.Tensor | None = None
+    cpu_cold_meta: torch.Tensor | None = None
+    cpu_cold_tok_ids: torch.Tensor | None = None
+    route_log_table: torch.Tensor | None = None
+    sensitivity_table: torch.Tensor | None = None
+    pin_file_sha256: str | None = None
 
     def reset_expert_caches_for_export(self) -> None:
         if self.ep8_stage_buf is not None:
             self.ep8_stage_buf.zero_()
+        for t in (self.cpu_seq_dev, self.cpu_cold_meta, self.cpu_cold_tok_ids, self.route_log_table):
+            if t is not None:
+                t.zero_()
+        if self.cpu_mailbox_region is not None:
+            self.cpu_mailbox_region.host_view.zero_()
+        if self.cpu_hot_masks_region is not None:
+            self.cpu_hot_masks_region.host_view.fill_(0xFF)
         for layer in self.layers:
             ffn = layer.feed_forward
             if isinstance(ffn, MoEFeedForwardWeights) and isinstance(
@@ -182,6 +201,10 @@ class ModelWeights:
                 for start, end in self.host_weights.inactive_ranges()
                 if end > start
             )
+        if self.cpu_mailbox_region is not None:
+            ranges.append((int(self.cpu_mailbox_region.address), int(self.cpu_mailbox_region.extent)))
+        if self.cpu_hot_masks_region is not None:
+            ranges.append((int(self.cpu_hot_masks_region.address), int(self.cpu_hot_masks_region.extent)))
         return tuple(ranges)
 
     @property
@@ -515,6 +538,73 @@ class ModelWeights:
                 name_prefix="ergo-exl3-mia-host",
             )
 
+        # Improvement 3: optional work-domain pin file (unset = stock index-order behavior).
+        pin_data = None
+        pin_file_sha256 = None
+        fallback_counts = None
+        raw_pin_path = os.environ.get("FLARE_ERGO_EXL3_PIN_FILE", "").strip()
+        if raw_pin_path:
+            # L2: Refuse pin file unless Parallax LFU is active and static_hot == 0.
+            from .ergo_exlr8_ep8_sm89 import is_exl3_ep8_parallax_lfu_enabled
+
+            if not is_exl3_ep8_parallax_lfu_enabled():
+                raise ValueError(
+                    "FLARE_ERGO_EXL3_PIN_FILE requires Parallax LFU mode (FLARE_ERGO_EP8_PARALLAX_LFU=1); "
+                    "LRU mode with static_hot conflicts with permuted pin layouts"
+                )
+            raw_sh = os.environ.get("FLARE_ERGO_EP8_STATIC_HOT", "0").strip()
+            if raw_sh and int(raw_sh) > 0:
+                raise ValueError(
+                    f"FLARE_ERGO_EXL3_PIN_FILE requires static_hot=0, got FLARE_ERGO_EP8_STATIC_HOT={raw_sh}"
+                )
+            pin_data, pin_file_sha256 = load_ergo_pin_file(raw_pin_path)
+            raw_fb_path = os.environ.get("FLARE_ERGO_GENERAL_COUNTS_FILE", "").strip()
+            if raw_fb_path and Path(raw_fb_path).is_file():
+                fallback_counts = _json.loads(Path(raw_fb_path).read_text(encoding="utf-8"))
+
+        # Pandora hybrid GPU (EXL3 hot) || Dual-Socket CPU (MXFP4 cold/overflow) shared buffers:
+        #   - 20 MiB named MappedHost mailbox ("ergo_cpu_moe_mailbox", 0 bytes in exported archive)
+        #   - 4 KiB named MappedHost hot-residency table ("ergo_cpu_moe_hot_masks", 0 bytes in archive, H6)
+        #   - Tiny persistent GPU control/telemetry tables (64 KiB route_log + 64 KiB sensitivity)
+        num_moe = sum(1 for li in range(config.layers) if config.is_moe_layer(li))
+        cpu_mailbox_region = None
+        cpu_mailbox = None
+        cpu_hot_masks_region = None
+        cpu_hot_masks = None
+        cpu_seq_dev = None
+        cpu_cold_meta = None
+        cpu_cold_tok_ids = None
+        route_log_table = None
+        sensitivity_table = None
+        if core_storage is not None and (elastic_min_slots is not None or max_slots < e_local):
+            cpu_mailbox_region = core_storage.host_allocate(
+                "ergo_cpu_moe_mailbox", (20 * 1024 * 1024,), torch.uint8
+            )
+            cpu_mailbox_region.host_view.zero_()
+            cpu_mailbox = cpu_mailbox_region.device_view
+            cpu_hot_masks_region = core_storage.host_allocate(
+                "ergo_cpu_moe_hot_masks", (4096,), torch.uint8
+            )
+            cpu_hot_masks_region.host_view.fill_(0xFF)
+            cpu_hot_masks = cpu_hot_masks_region.device_view
+            cpu_seq_dev = persistent_zeros((1,), dtype=torch.int64, device=dev)
+            cpu_cold_meta = persistent_zeros((8,), dtype=torch.int32, device=dev)
+            cpu_cold_tok_ids = persistent_zeros((128,), dtype=torch.int32, device=dev)
+            route_log_table = persistent_zeros((num_moe, config.num_experts), dtype=torch.int32, device=dev)
+            raw_sens_path = os.environ.get("FLARE_ERGO_CPU_MOE_SENSITIVITY_FILE", "").strip()
+            if raw_sens_path:
+                sens_np, _sens_sha = load_ergo_sensitivity_table(
+                    raw_sens_path, num_layers=num_moe, num_experts=config.num_experts
+                )
+                sensitivity_table = persistent_copy(torch.from_numpy(sens_np).to(device=dev))
+            else:
+                sensitivity_table = persistent_zeros(
+                    (num_moe, config.num_experts), dtype=torch.float32, device=dev
+                )
+            if dev.type == "cuda":
+                for t in (cpu_seq_dev, cpu_cold_meta, cpu_cold_tok_ids, route_log_table, sensitivity_table):
+                    record_numeric_tensor(t)
+
         def _pack_dense(w_cpu: torch.Tensor):
             w_dev = w_cpu.contiguous().to(device=dev)
             if use_row_fp8_dense:
@@ -584,6 +674,7 @@ class ModelWeights:
 
                 # 2. Layers 0..63
                 layers_list: list[LayerWeights] = []
+                moe_layer_ordinal = 0
                 for layer_idx in range(config.layers):
                     pfx = f"layers.{layer_idx}"
                     a = config.attention(layer_idx)
@@ -666,7 +757,21 @@ class ModelWeights:
                             out_norm_local=eon_local,
                             core_storage=core_storage,
                             host_arena=host_arena,
+                            pin_data=pin_data,
+                            fallback_counts=fallback_counts,
+                            cpu_mailbox=cpu_mailbox,
+                            cpu_hot_masks=cpu_hot_masks,
+                            cpu_seq_dev=cpu_seq_dev,
+                            cpu_cold_meta=cpu_cold_meta,
+                            cpu_cold_tok_ids=cpu_cold_tok_ids,
+                            route_log_counts=(
+                                route_log_table[moe_layer_ordinal] if route_log_table is not None else None
+                            ),
+                            sensitivity_row=(
+                                sensitivity_table[moe_layer_ordinal] if sensitivity_table is not None else None
+                            ),
                         )
+                        moe_layer_ordinal += 1
                         ffn = MoEFeedForwardWeights(
                             router=router_t,
                             router_bias=router_bias,
@@ -701,6 +806,10 @@ class ModelWeights:
         mapped_host_bytes = 0
         if use_host_emb:
             mapped_host_bytes += int(embedding.nbytes)
+        if cpu_mailbox_region is not None:
+            mapped_host_bytes += int(cpu_mailbox_region.extent)
+        if cpu_hot_masks_region is not None:
+            mapped_host_bytes += int(cpu_hot_masks_region.extent)
         for layer in layers_list:
             ffn = layer.feed_forward
             if isinstance(ffn, MoEFeedForwardWeights) and isinstance(ffn.experts, Exlr8RoutedExpertsWeights):
@@ -741,6 +850,16 @@ class ModelWeights:
             ep8_stage_buf=ep8_stage_buf,
             vram_cache_pool=None,
             elastic_min_slots=elastic_min_slots,
+            cpu_mailbox_region=cpu_mailbox_region,
+            cpu_mailbox=cpu_mailbox,
+            cpu_hot_masks_region=cpu_hot_masks_region,
+            cpu_hot_masks=cpu_hot_masks,
+            cpu_seq_dev=cpu_seq_dev,
+            cpu_cold_meta=cpu_cold_meta,
+            cpu_cold_tok_ids=cpu_cold_tok_ids,
+            route_log_table=route_log_table,
+            sensitivity_table=sensitivity_table,
+            pin_file_sha256=pin_file_sha256,
         )
 
     @classmethod

@@ -43,6 +43,7 @@ Loader <-> kernel (``ergo_exlr8_ep8_sm89.cu``) per-layer ``EP8`` tensor contract
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -129,6 +130,142 @@ def is_exl3_mcg_snapshot(snapshot: str | Path) -> bool:
         and quant.get("quant_method") == "exl3"
         and str(quant.get("codebook", "")).strip().lower() == EXL3_MCG_CODEBOOK_NAME
     )
+
+
+def load_ergo_pin_file(path: str | Path) -> tuple[dict[str, Any], str]:
+    """Load an Improvement 3 work-domain pin JSON file and return ``(parsed_dict, sha256_hex)``."""
+    p = Path(path)
+    raw = p.read_bytes()
+    sha256_hex = hashlib.sha256(raw).hexdigest()
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("layers"), dict):
+        raise ValueError(f"invalid Ergo pin file {p}: expected JSON object with 'layers' dict")
+    return data, sha256_hex
+
+
+def load_ergo_sensitivity_table(
+    path: str | Path, *, num_layers: int = 63, num_experts: int = 256
+) -> tuple[np.ndarray, str]:
+    """Load an Improvement 2.6 ``[num_layers, num_experts]`` float32 sensitivity table."""
+    p = Path(path)
+    raw = p.read_bytes()
+    sha256_hex = hashlib.sha256(raw).hexdigest()
+    expected_bytes = num_layers * num_experts * 4
+    if len(raw) == expected_bytes and not raw.startswith((b"{", b"[")):
+        arr = np.frombuffer(raw, dtype=np.float32).reshape(num_layers, num_experts).copy()
+        arr = np.where(np.isfinite(arr) & (arr >= 0.0), arr, 0.0).astype(np.float32)
+        return arr, sha256_hex
+    data = json.loads(raw.decode("utf-8"))
+    arr = np.zeros((num_layers, num_experts), dtype=np.float32)
+    if isinstance(data, dict) and isinstance(data.get("layers"), dict):
+        layers = data["layers"]
+        for li in range(num_layers):
+            row = layers.get(str(li + 1))
+            if isinstance(row, list):
+                n = min(num_experts, len(row))
+                vals = np.asarray(row[:n], dtype=np.float32)
+                arr[li, :n] = np.where(np.isfinite(vals) & (vals >= 0.0), vals, 0.0)
+        return arr, sha256_hex
+    rows = data.get("table") if isinstance(data, dict) else data
+    if isinstance(rows, list):
+        for li in range(min(num_layers, len(rows))):
+            row = rows[li]
+            if isinstance(row, list):
+                n = min(num_experts, len(row))
+                vals = np.asarray(row[:n], dtype=np.float32)
+                arr[li, :n] = np.where(np.isfinite(vals) & (vals >= 0.0), vals, 0.0)
+        return arr, sha256_hex
+    raise ValueError(f"invalid Ergo sensitivity file {p}: expected 63x256 raw f32 or JSON layers/table")
+
+
+def resolve_exl3_pin_layout(
+    *,
+    pin_data: dict[str, Any] | None,
+    layer_index: int,
+    ep_rank: int,
+    e_local: int,
+    max_slots: int,
+    min_slots: int | None,
+    fallback_counts: dict[str, Any] | None = None,
+) -> tuple[np.ndarray, np.ndarray, int, np.ndarray]:
+    """Compute initial ``(slot_to_expert, expert_to_slot, pinned_mask_u64, freq_seed_i16)`` for one layer/rank.
+
+    When ``pin_data`` is ``None``, returns exact stock index-order placement (``0..max_slots-1``),
+    ``pinned_mask_u64 = 0``, and zero ``freq_seed``. When ``pin_data`` is provided:
+      * Maps global expert IDs to this rank's contiguous slice ``[ep_rank*e_local .. (ep_rank+1)*e_local)``.
+      * Places top ``pin_count = min_slots`` local experts into slots ``0 .. pin_count-1`` (protected
+        from both TinyLFU eviction via ``pinned_mask_u64`` and Elastic VMM upper-band shrink).
+      * Fills any shortfall from ``fallback_counts`` (Hugh's general counts) then ascending local ID.
+      * Places the next ``max_slots - pin_count`` ranked experts into slots ``pin_count .. max_slots-1``.
+      * Seeds ``freq_table`` scaled into ``[1..64]`` so TinyLFU starts warm and periodic halving adapts.
+    """
+    if pin_data is None:
+        s2e = np.arange(max_slots, dtype=np.int32)
+        e2s = np.full((e_local,), -1, dtype=np.int32)
+        e2s[:max_slots] = s2e
+        return s2e, e2s, 0, np.zeros((e_local,), dtype=np.int16)
+
+    base_ge = ep_rank * e_local
+    end_ge = base_ge + e_local
+    entries = (pin_data.get("layers") or {}).get(str(layer_index), [])
+    ranked: list[tuple[int, float]] = []
+    seen = [False] * e_local
+    for idx, item in enumerate(entries):
+        if isinstance(item, dict):
+            ge = int(item["expert"])
+            cnt = max(0.0, float(item.get("count", max(1, len(entries) - idx))))
+        else:
+            ge = int(item)
+            cnt = float(max(1, len(entries) - idx))
+        if base_ge <= ge < end_ge:
+            le = ge - base_ge
+            if not seen[le]:
+                seen[le] = True
+                ranked.append((le, cnt))
+
+    # Optional fallback from Hugh's general counts if rank list has fewer than e_local entries.
+    if len(ranked) < e_local and fallback_counts is not None:
+        counts_all = fallback_counts.get("counts_all")
+        if isinstance(counts_all, list) and 0 <= (layer_index - 1) < len(counts_all):
+            fb_row = counts_all[layer_index - 1]
+        else:
+            layers_map = fallback_counts.get("layers") or (counts_all if isinstance(counts_all, dict) else {})
+            fb_row = layers_map.get(str(layer_index)) or layers_map.get(f"layer_{layer_index}")
+        if isinstance(fb_row, list) and len(fb_row) >= end_ge:
+            fb_local = [
+                (le, max(0.0, float(fb_row[base_ge + le])))
+                for le in range(e_local)
+                if not seen[le]
+            ]
+            fb_local.sort(key=lambda pair: (-pair[1], pair[0]))
+            for le, cnt in fb_local:
+                seen[le] = True
+                ranked.append((le, cnt * 0.01))
+
+    for le in range(e_local):
+        if not seen[le]:
+            ranked.append((le, 0.0))
+
+    s2e = np.full((max_slots,), -1, dtype=np.int32)
+    e2s = np.full((e_local,), -1, dtype=np.int32)
+    for slot, (le, _cnt) in enumerate(ranked[:max_slots]):
+        s2e[slot] = le
+        e2s[le] = slot
+
+    pin_count = min(int(min_slots) if min_slots is not None else 0, max_slots, e_local, 64)
+    pinned_mask_u64 = ((1 << pin_count) - 1) if pin_count > 0 else 0
+
+    freq_seed = np.zeros((e_local,), dtype=np.int16)
+    max_score = max((cnt for _le, cnt in ranked), default=0.0)
+    if max_score > 0.0:
+        for le, cnt in ranked:
+            if cnt > 0.0:
+                scaled = int(round((cnt / max_score) * 63.0)) + 1
+                freq_seed[le] = min(64, max(1, scaled))
+    else:
+        for pos, (le, _cnt) in enumerate(ranked[:max_slots]):
+            freq_seed[le] = max(1, 64 - pos)
+    return s2e, e2s, pinned_mask_u64, freq_seed
 
 
 def resolve_exl3_elastic_slots(
@@ -773,6 +910,7 @@ class Exlr8SharedExpertWeights:
     "lfu_meta",
     "layer_epoch",
     "prefill_freq",
+    "pinned_mask",
 ))
 @dataclass(frozen=True)
 class Exlr8RoutedExpertsWeights:
@@ -848,6 +986,17 @@ class Exlr8RoutedExpertsWeights:
     lfu_meta: torch.Tensor | None = None
     layer_epoch: torch.Tensor | None = None
     prefill_freq: torch.Tensor | None = None
+    pinned_mask: torch.Tensor | None = None  # int64[1] bitmask of pinned slots [0..min_slots-1]
+    initial_slot_to_expert: tuple[int, ...] | None = None
+    initial_freq_seed: tuple[int, ...] | None = None
+    # Shared Pandora hybrid CPU-MoE & Improvement 2/3 runtime buffers (non-owned views)
+    cpu_mailbox: torch.Tensor | None = None
+    cpu_hot_masks: torch.Tensor | None = None
+    cpu_seq_dev: torch.Tensor | None = None
+    cpu_cold_meta: torch.Tensor | None = None
+    cpu_cold_tok_ids: torch.Tensor | None = None
+    route_log_counts: torch.Tensor | None = None
+    sensitivity_row: torch.Tensor | None = None
 
     @property
     def slot_bytes(self) -> int:
@@ -986,10 +1135,19 @@ class Exlr8RoutedExpertsWeights:
         if self.elastic_min_slots is None or self.expert_to_slot is None:
             return
         dev = self.w_up.device
-        idx = torch.arange(self.max_slots, dtype=torch.int32, device=dev)
         self.expert_to_slot.fill_(-1)
-        self.expert_to_slot[: self.max_slots].copy_(idx)
-        self.slot_to_expert.copy_(idx)
+        if self.initial_slot_to_expert is not None and len(self.initial_slot_to_expert) == self.max_slots:
+            s2e_t = torch.tensor(self.initial_slot_to_expert, dtype=torch.int32, device=dev)
+            e2s_np = np.full((self.num_local_experts,), -1, dtype=np.int32)
+            for slot, le in enumerate(self.initial_slot_to_expert):
+                if 0 <= le < self.num_local_experts:
+                    e2s_np[le] = slot
+            self.expert_to_slot.copy_(torch.from_numpy(e2s_np).to(device=dev))
+            self.slot_to_expert.copy_(s2e_t)
+        else:
+            idx = torch.arange(self.max_slots, dtype=torch.int32, device=dev)
+            self.expert_to_slot[: self.max_slots].copy_(idx)
+            self.slot_to_expert.copy_(idx)
         self.slot_stamp.fill_(1)
         self.active_slots.fill_(self.max_slots)
         if self.lru_clock is not None:
@@ -1005,6 +1163,12 @@ class Exlr8RoutedExpertsWeights:
         ):
             if t is not None:
                 t.zero_()
+        if (
+            self.freq_table is not None
+            and self.initial_freq_seed is not None
+            and len(self.initial_freq_seed) == self.num_local_experts
+        ):
+            self.freq_table.copy_(torch.tensor(self.initial_freq_seed, dtype=torch.int16, device=dev))
 
     def decode_lru_zero_ranges(self) -> tuple[tuple[int, int], ...]:
         if self.host_w_up is None or self.host_w_dn is None:
@@ -1780,6 +1944,15 @@ def load_exl3_mcg_layer_experts(
     out_norm_local: torch.Tensor | None = None,
     core_storage=None,
     host_arena=None,
+    pin_data: dict[str, Any] | None = None,
+    fallback_counts: dict[str, Any] | None = None,
+    cpu_mailbox: torch.Tensor | None = None,
+    cpu_hot_masks: torch.Tensor | None = None,
+    cpu_seq_dev: torch.Tensor | None = None,
+    cpu_cold_meta: torch.Tensor | None = None,
+    cpu_cold_tok_ids: torch.Tensor | None = None,
+    route_log_counts: torch.Tensor | None = None,
+    sensitivity_row: torch.Tensor | None = None,
 ) -> Exlr8RoutedExpertsWeights:
     """Load rank-local Mia-AiLab ExLlamaV3 v1.2.0 ``mcg`` routed experts in ``EP8`` Elastic VMM v2.
 
@@ -1862,6 +2035,9 @@ def load_exl3_mcg_layer_experts(
     host_w_up = host_w_dn = None
     expert_to_slot = slot_to_expert = slot_stamp = active_slots = None
     lru_clock = freq_table = last_seen = slot_born = cooldown = lfu_meta = layer_epoch = prefill_freq = None
+    pinned_mask = None
+    initial_s2e_tuple: tuple[int, ...] | None = None
+    initial_freq_tuple: tuple[int, ...] | None = None
 
     if elastic_min_slots is not None or max_slots < e_local:
         if dev.type == "cuda" and core_storage is not None and elastic_min_slots is not None:
@@ -1874,8 +2050,24 @@ def load_exl3_mcg_layer_experts(
         else:
             w_up = _alloc_tensor((max_slots, up_slot_bytes), torch.uint8, dev, persistent=True)
             w_dn = _alloc_tensor((max_slots, down_slot_bytes), torch.uint8, dev, persistent=True)
-        w_up.copy_(torch.from_numpy(raw_up_np[:max_slots]), non_blocking=False)
-        w_dn.copy_(torch.from_numpy(raw_dn_np[:max_slots]), non_blocking=False)
+
+        s2e_np, e2s_np, pinned_mask_u64, freq_seed_np = resolve_exl3_pin_layout(
+            pin_data=pin_data,
+            layer_index=layer_index,
+            ep_rank=ep_rank,
+            e_local=e_local,
+            max_slots=max_slots,
+            min_slots=elastic_min_slots,
+            fallback_counts=fallback_counts,
+        )
+        if pin_data is not None:
+            initial_s2e_tuple = tuple(int(x) for x in s2e_np.tolist())
+            initial_freq_tuple = tuple(int(x) for x in freq_seed_np.tolist())
+            w_up.copy_(torch.from_numpy(raw_up_np[s2e_np]), non_blocking=False)
+            w_dn.copy_(torch.from_numpy(raw_dn_np[s2e_np]), non_blocking=False)
+        else:
+            w_up.copy_(torch.from_numpy(raw_up_np[:max_slots]), non_blocking=False)
+            w_dn.copy_(torch.from_numpy(raw_dn_np[:max_slots]), non_blocking=False)
         if dev.type == "cuda":
             record_numeric_tensor(w_up)
             record_numeric_tensor(w_dn)
@@ -1891,23 +2083,22 @@ def load_exl3_mcg_layer_experts(
                 host_w_up = host_w_up.pin_memory()
                 host_w_dn = host_w_dn.pin_memory()
 
-        e2s_np = np.full((e_local,), -1, dtype=np.int32)
-        e2s_np[:max_slots] = np.arange(max_slots, dtype=np.int32)
-        s2e_np = np.arange(max_slots, dtype=np.int32)
         expert_to_slot = _copy_tensor(torch.from_numpy(e2s_np), dev)
         slot_to_expert = _copy_tensor(torch.from_numpy(s2e_np), dev)
         slot_stamp = _copy_tensor(torch.ones((max_slots,), dtype=torch.int64), dev)
         active_slots = _copy_tensor(torch.tensor([max_slots], dtype=torch.int32), dev)
         lru_clock = _copy_tensor(torch.ones((1,), dtype=torch.int64), dev)
-        freq_table = _alloc_tensor((e_local,), torch.int16, dev, persistent=True, zeros=True)
+        freq_table = _copy_tensor(torch.from_numpy(freq_seed_np), dev)
         last_seen = _alloc_tensor((e_local,), torch.int32, dev, persistent=True, zeros=True)
         slot_born = _alloc_tensor((max_slots,), torch.int32, dev, persistent=True, zeros=True)
         cooldown = _alloc_tensor((e_local,), torch.int32, dev, persistent=True, zeros=True)
         lfu_meta = _alloc_tensor((8,), torch.int32, dev, persistent=True, zeros=True)
         layer_epoch = _alloc_tensor((1,), torch.int32, dev, persistent=True, zeros=True)
         prefill_freq = _alloc_tensor((e_local,), torch.int32, dev, persistent=True, zeros=True)
+        mask_i64 = int(np.array([pinned_mask_u64], dtype=np.uint64).view(np.int64)[0])
+        pinned_mask = _copy_tensor(torch.tensor([mask_i64], dtype=torch.int64), dev)
         if dev.type == "cuda":
-            for t in (freq_table, last_seen, slot_born, cooldown, lfu_meta, layer_epoch, prefill_freq):
+            for t in (last_seen, slot_born, cooldown, lfu_meta, layer_epoch, prefill_freq):
                 record_numeric_tensor(t)
     else:
         w_up = _copy_tensor(torch.from_numpy(raw_up_np), dev)
@@ -1976,4 +2167,14 @@ def load_exl3_mcg_layer_experts(
         lfu_meta=lfu_meta,
         layer_epoch=layer_epoch,
         prefill_freq=prefill_freq,
+        pinned_mask=pinned_mask,
+        initial_slot_to_expert=initial_s2e_tuple,
+        initial_freq_seed=initial_freq_tuple,
+        cpu_mailbox=cpu_mailbox,
+        cpu_hot_masks=cpu_hot_masks,
+        cpu_seq_dev=cpu_seq_dev,
+        cpu_cold_meta=cpu_cold_meta,
+        cpu_cold_tok_ids=cpu_cold_tok_ids,
+        route_log_counts=route_log_counts,
+        sensitivity_row=sensitivity_row,
     )

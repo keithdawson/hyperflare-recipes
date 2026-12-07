@@ -5543,7 +5543,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void ep8_decode_lru_plan(
     uint32_t num_local_experts,
     uint32_t static_hot,
     uint32_t max_slots,
-    int32_t allow_evict
+    int32_t allow_evict,
+    const uint64_t* __restrict__ pinned_slot_mask_ptr
 ) {
     __shared__ uint32_t sm_hit[MAX_LOCAL_EXPERTS];
     const uint32_t tid = threadIdx.x;
@@ -5602,6 +5603,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void ep8_decode_lru_plan(
             }
         }
 
+        const uint64_t pinned_slot_mask = (pinned_slot_mask_ptr != nullptr) ? pinned_slot_mask_ptr[0] : 0ull;
         // Fill misses into dynamic LRU slots [static_hot .. eff_slots - 1]
         uint32_t n_cold_fill = 0u;
         if (allow_evict > 0 && eff_slots > static_hot) {
@@ -5614,6 +5616,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void ep8_decode_lru_plan(
                 int64_t best_ts = 0x7fffffffffffffffLL;
                 int32_t best_old_e = -1;
                 for (uint32_t s = static_hot; s < eff_slots; ++s) {
+                    if (s < 64u && ((pinned_slot_mask >> s) & 1ull) != 0ull) continue;
                     int64_t ts = slot_stamp[s];
                     if (ts >= clk) continue;  // never evict a same-step hit or same-step fill
                     if (allow_evict == 2 && ts > 0) continue;  // fill-free-only
@@ -6454,10 +6457,12 @@ extern "C" __global__ __launch_bounds__(64, 2) void ep8_prefill_d2d_install_plan
     uint32_t num_local_experts,
     uint32_t max_slots,
     uint32_t k_spare,
-    uint32_t d2d_seed_cap
+    uint32_t d2d_seed_cap,
+    const uint64_t* __restrict__ pinned_slot_mask_ptr
 ) {
     if (blockIdx.x != 0u || threadIdx.x != 0u) return;
 
+    const uint64_t pinned_slot_mask = (pinned_slot_mask_ptr != nullptr) ? pinned_slot_mask_ptr[0] : 0ull;
     const uint32_t eff_slots = ep8_clamp_eff_slots(active_slots_ptr, max_slots);
     const uint32_t eff_k_spare = (k_spare < eff_slots) ? k_spare : 0u;
     const uint32_t live_cap = eff_slots - eff_k_spare;
@@ -6504,8 +6509,17 @@ extern "C" __global__ __launch_bounds__(64, 2) void ep8_prefill_d2d_install_plan
     }
 
     // Select top live_cap experts (num_local_experts <= 64, O(E_l * live_cap) in registers!)
+    // Always retain experts resident in pinned slots (Improvement 3 work-domain core).
     uint32_t picked = 0u;
-    for (uint32_t k = 0u; k < live_cap && k < num_local_experts; ++k) {
+    for (uint32_t s = 0u; s < eff_slots && s < 64u; ++s) {
+        if (((pinned_slot_mask >> s) & 1ull) == 0ull) continue;
+        int32_t oe = slot_to_expert[s];
+        if (oe >= 0 && static_cast<uint32_t>(oe) < num_local_experts && !in_hot[oe]) {
+            in_hot[oe] = 1u;
+            picked++;
+        }
+    }
+    for (uint32_t k = picked; k < live_cap && k < num_local_experts; ++k) {
         uint64_t best_k = 0ull;
         int32_t best_e = -1;
         for (uint32_t le = 0u; le < num_local_experts; ++le) {
@@ -6520,10 +6534,11 @@ extern "C" __global__ __launch_bounds__(64, 2) void ep8_prefill_d2d_install_plan
         picked++;
     }
 
-    // Collect free/evictable VRAM slots [0..eff_slots-1]
+    // Collect free/evictable VRAM slots [0..eff_slots-1] (never evicting pinned slots)
     int32_t free_slots[MAX_LOCAL_EXPERTS];
     uint32_t n_free = 0u;
     for (uint32_t s = 0u; s < eff_slots; ++s) {
+        if (s < 64u && ((pinned_slot_mask >> s) & 1ull) != 0ull) continue;
         int32_t oe = slot_to_expert[s];
         if (oe < 0 || static_cast<uint32_t>(oe) >= num_local_experts) {
             slot_to_expert[s] = -1;
@@ -6643,7 +6658,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void ep8_parallax_lfu_plan(
     uint32_t reset_window,
     uint32_t cooldown_steps,
     uint32_t min_tenure,
-    uint32_t admit_threshold
+    uint32_t admit_threshold,
+    const uint64_t* __restrict__ pinned_slot_mask_ptr
 ) {
     __shared__ uint32_t s_counts[MAX_LOCAL_EXPERTS];
     const uint32_t tid = threadIdx.x;
@@ -6669,6 +6685,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void ep8_parallax_lfu_plan(
     __syncthreads();
 
     if (tid != 0u) return;
+
+    const uint64_t pinned_slot_mask = (pinned_slot_mask_ptr != nullptr) ? pinned_slot_mask_ptr[0] : 0ull;
 
     // 1. Dekker Half 1: mark layer ACTIVE (even -> odd)
     if (layer_epoch != nullptr) {
@@ -6739,6 +6757,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void ep8_parallax_lfu_plan(
         uint64_t best_vk = ~0ull;
         int32_t best_s = -1;
         for (uint32_t s = 0u; s < eff_slots; ++s) {
+            if (s < 64u && ((pinned_slot_mask >> s) & 1ull) != 0ull) continue;
             int32_t ve = slot_to_expert[s];
             if (ve < 0 || static_cast<uint32_t>(ve) >= num_local_experts) continue;
             if (s_counts[ve] > 0u) continue;
@@ -6807,11 +6826,12 @@ extern "C" __global__ __launch_bounds__(256, 2) void ep8_parallax_lfu_plan(
             continue;
         }
 
-        // Find coldest eligible victim among UNHIT resident slots (respecting min_tenure)
+        // Find coldest eligible victim among UNHIT resident slots (respecting min_tenure & pinned_slot_mask)
         uint64_t best_vk = ~0ull;
         int32_t best_vs = -1;
         for (uint32_t s = 0u; s < eff_slots; ++s) {
             if (vic_taken[s]) continue;
+            if (s < 64u && ((pinned_slot_mask >> s) & 1ull) != 0ull) continue;
             int32_t ve = slot_to_expert[s];
             if (ve < 0 || static_cast<uint32_t>(ve) >= num_local_experts) continue;
             if (s_counts[ve] > 0u) continue; // never evict a current-step hit
@@ -6997,7 +7017,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void ep8_singlecopy_lfu_plan(
     uint32_t reset_window,
     uint32_t cooldown_steps,
     uint32_t min_tenure,
-    uint32_t admit_threshold
+    uint32_t admit_threshold,
+    const uint64_t* __restrict__ pinned_slot_mask_ptr
 ) {
     __shared__ uint32_t s_counts[MAX_LOCAL_EXPERTS];
     const uint32_t tid = threadIdx.x;
@@ -7024,6 +7045,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void ep8_singlecopy_lfu_plan(
 
     if (tid != 0u) return;
 
+    const uint64_t pinned_slot_mask = (pinned_slot_mask_ptr != nullptr) ? pinned_slot_mask_ptr[0] : 0ull;
     const uint32_t eff_slots = ep8_clamp_eff_slots(active_slots_ptr, max_slots);
     uint32_t step_now = lfu_meta[0] + 1u;
     lfu_meta[0] = step_now;
@@ -7119,11 +7141,12 @@ extern "C" __global__ __launch_bounds__(256, 2) void ep8_singlecopy_lfu_plan(
         if (n_empty > 0u) {
             dst_slot = empty_slots[--n_empty];
         } else {
-            // Find coldest eligible victim among UNHIT resident slots (s_counts[ve] == 0 invariant!)
+            // Find coldest eligible victim among UNHIT resident slots (s_counts[ve] == 0 & unpinned invariant!)
             uint64_t best_vk = ~0ull;
             int32_t best_vs = -1;
             for (uint32_t s = 0u; s < eff_slots; ++s) {
                 if (vic_taken[s]) continue;
+                if (s < 64u && ((pinned_slot_mask >> s) & 1ull) != 0ull) continue;
                 int32_t ve = slot_to_expert[s];
                 if (ve < 0 || static_cast<uint32_t>(ve) >= num_local_experts) continue;
                 if (s_counts[ve] > 0u) continue; // NEVER evict a current-step hit

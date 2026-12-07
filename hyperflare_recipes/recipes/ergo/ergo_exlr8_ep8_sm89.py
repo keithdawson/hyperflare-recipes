@@ -123,6 +123,20 @@ def is_exl3_ep8_d2d_install_enabled() -> bool:
     return raw not in ("0", "false", "no", "off")
 
 
+def resolve_cpu_moe_promote_cfg(max_promote: int, admit_threshold: int) -> tuple[int, int]:
+    """M1: Cap decode H2D promotions & lengthen admit threshold when hybrid CPU-MoE is active.
+
+    Cold misses are already computed in parallel on dual-socket EPYC (~55 us/expert), so
+    paging missed experts over the shared 52 GB/s PCIe uplink every step causes needless
+    contention. Defaults: max_promote capped to 1, admit_threshold floor raised to 8.
+    """
+    raw_mp = os.environ.get("FLARE_ERGO_CPU_MOE_MAX_PROMOTE", "1").strip()
+    mp_cap = max(0, int(raw_mp)) if raw_mp else 1
+    raw_ad = os.environ.get("FLARE_ERGO_CPU_MOE_ADMIT_THRESHOLD", "8").strip()
+    ad_floor = max(1, int(raw_ad)) if raw_ad else 8
+    return min(int(max_promote), mp_cap), max(int(admit_threshold), ad_floor)
+
+
 def resolve_exl3_ep8_k_spare(max_slots: int) -> int:
     """Rotating spare slots reserved inside [0..eff_slots-1] for decode promotion (default 0 = M-05 single-copy)."""
     if not is_exl3_ep8_parallax_lfu_enabled() or max_slots < 2:
@@ -130,6 +144,30 @@ def resolve_exl3_ep8_k_spare(max_slots: int) -> int:
     raw = os.environ.get("FLARE_ERGO_EP8_K_SPARE", "0").strip()
     val = int(raw) if raw else 0
     return max(0, min(val, max_slots - 1))
+
+
+def _resolve_cpu_moe_overflow_cfg() -> tuple[int, float, float, float, float, float]:
+    """Resolve Improvement 2 overflow parameters (default OFF, conservative fallback costs)."""
+    raw_en = os.environ.get("FLARE_ERGO_CPU_MOE_OVERFLOW", "0").strip().lower()
+    enabled = raw_en not in ("", "0", "false", "no", "off")
+    raw_max = os.environ.get("FLARE_ERGO_CPU_MOE_OVERFLOW_MAX", "4").strip()
+    ovf_max = max(0, min(16, int(raw_max) if raw_max else 4)) if enabled else 0
+
+    def _env_f(name: str, default: float) -> float:
+        raw = os.environ.get(name, "").strip()
+        if not raw:
+            return default
+        val = float(raw)
+        return val if val >= 0.0 else default
+
+    return (
+        ovf_max,
+        _env_f("FLARE_ERGO_CPU_MOE_A_GPU", 20.2),
+        _env_f("FLARE_ERGO_CPU_MOE_B_GPU", 1.2),
+        _env_f("FLARE_ERGO_CPU_MOE_A_CPU", 60.0),
+        _env_f("FLARE_ERGO_CPU_MOE_B_CPU", 2.5),
+        _env_f("FLARE_ERGO_CPU_MOE_SYNC_US", 20.0),
+    )
 
 
 def _split_dual_stage_buf(
@@ -603,6 +641,7 @@ def _ergo_exlr8_ep8_prefill_d2d_install_op(
     last_seen: torch.Tensor,
     slot_born: torch.Tensor,
     lfu_meta: torch.Tensor,
+    pinned_mask: torch.Tensor | None,
     scratch: list[torch.Tensor],
     num_local_experts: int,
     max_slots: int,
@@ -643,6 +682,7 @@ def _ergo_exlr8_ep8_prefill_d2d_install_op(
             ctypes.c_uint32(max_slots),
             ctypes.c_uint32(k_spare),
             ctypes.c_uint32(d2d_seed_cap),
+            ctypes.c_uint64(_ptr(pinned_mask)),
         ],
     )
     for stage_t, vram_t, u4 in ((stage_up, w_up, u4_up), (stage_dn, w_dn, u4_dn)):
@@ -678,6 +718,7 @@ def _fake_ergo_exlr8_ep8_prefill_d2d_install_op(
     last_seen,
     slot_born,
     lfu_meta,
+    pinned_mask,
     scratch,
     num_local_experts,
     max_slots,
@@ -709,6 +750,7 @@ def _fake_ergo_exlr8_ep8_prefill_d2d_install_op(
         "out_bf16",
         "scratch",
         "lfu_scratch",
+        "cpu_scratch",
     ),
 )
 def _ergo_exlr8_ep8_decode_parallax_op(
@@ -738,9 +780,12 @@ def _ergo_exlr8_ep8_decode_parallax_op(
     cooldown: torch.Tensor,
     lfu_meta: torch.Tensor,
     layer_epoch: torch.Tensor,
+    pinned_mask: torch.Tensor | None,
+    sensitivity_row: torch.Tensor | None,
     out_bf16: torch.Tensor,
     scratch: list[torch.Tensor],
     lfu_scratch: list[torch.Tensor],
+    cpu_scratch: list[torch.Tensor],
     num_global_experts: int,
     num_local_experts: int,
     max_slots: int,
@@ -763,6 +808,14 @@ def _ergo_exlr8_ep8_decode_parallax_op(
     ksplit_up: int,
     ksplit_dn: int,
     quant_cap: float,
+    layer_idx: int,
+    ep_rank: int,
+    overflow_max: int,
+    a_gpu: float,
+    b_gpu: float,
+    a_cpu: float,
+    b_cpu: float,
+    sync_us: float,
 ) -> None:
     """Async Exact-32 TinyLFU dual-tensor decode with Dekker Epoch-RCU & strict H2D-vs-P2P isolation."""
     from .ergo_tfq5_ep8_sm89 import get_ep8_copy_stream, launch as launch_ep8, load_ep8_functions
@@ -812,6 +865,7 @@ def _ergo_exlr8_ep8_decode_parallax_op(
                 ctypes.c_uint32(cooldown_steps),
                 ctypes.c_uint32(min_tenure),
                 ctypes.c_uint32(admit_threshold),
+                ctypes.c_uint64(_ptr(pinned_mask)),
             ],
         )
         if max_promote > 0:
@@ -867,6 +921,7 @@ def _ergo_exlr8_ep8_decode_parallax_op(
                 ctypes.c_uint32(cooldown_steps),
                 ctypes.c_uint32(min_tenure),
                 ctypes.c_uint32(admit_threshold),
+                ctypes.c_uint64(_ptr(pinned_mask)),
             ],
         )
         copy_cu, copy_ext = get_ep8_copy_stream(dev)
@@ -901,6 +956,12 @@ def _ergo_exlr8_ep8_decode_parallax_op(
         max_ksplit=max_ksplit,
         fp8_only=fp8_only,
     )
+    cpu_mailbox = cpu_scratch[0] if len(cpu_scratch) >= 4 else None
+    cpu_seq_dev = cpu_scratch[1] if len(cpu_scratch) >= 4 else None
+    cpu_cold_meta = cpu_scratch[2] if len(cpu_scratch) >= 4 else None
+    cpu_cold_tok_ids = cpu_scratch[3] if len(cpu_scratch) >= 4 else None
+    route_log_counts = cpu_scratch[4] if len(cpu_scratch) >= 5 else None
+    hot_masks_table = cpu_scratch[5] if len(cpu_scratch) >= 6 else None
     run_exlr8_ep8_moe(
         hidden,
         topk_ids,
@@ -935,6 +996,21 @@ def _ergo_exlr8_ep8_decode_parallax_op(
         ksplit_up=int(ksplit_up),
         ksplit_dn=int(ksplit_dn),
         quant_cap=float(quant_cap),
+        cpu_mailbox=cpu_mailbox,
+        cpu_seq_dev=cpu_seq_dev,
+        cpu_cold_meta=cpu_cold_meta,
+        cpu_cold_tok_ids=cpu_cold_tok_ids,
+        layer_idx=int(layer_idx),
+        ep_rank=int(ep_rank),
+        route_log_counts=route_log_counts,
+        sensitivity_row=sensitivity_row,
+        hot_masks_table=hot_masks_table,
+        overflow_max=int(overflow_max),
+        a_gpu=float(a_gpu),
+        b_gpu=float(b_gpu),
+        a_cpu=float(a_cpu),
+        b_cpu=float(b_cpu),
+        sync_us=float(sync_us),
     )
 
     # 4. Legacy k_spare >= 1 Dekker layer exit & commit (skipped in M-05 single_copy mode!)
@@ -1003,9 +1079,12 @@ def _fake_ergo_exlr8_ep8_decode_parallax_op(
     cooldown,
     lfu_meta,
     layer_epoch,
+    pinned_mask,
+    sensitivity_row,
     out_bf16,
     scratch,
     lfu_scratch,
+    cpu_scratch,
     num_global_experts,
     num_local_experts,
     max_slots,
@@ -1028,6 +1107,14 @@ def _fake_ergo_exlr8_ep8_decode_parallax_op(
     ksplit_up,
     ksplit_dn,
     quant_cap,
+    layer_idx,
+    ep_rank,
+    overflow_max,
+    a_gpu,
+    b_gpu,
+    a_cpu,
+    b_cpu,
+    sync_us,
 ) -> None:
     return None
 
@@ -1047,6 +1134,7 @@ def _fake_ergo_exlr8_ep8_decode_parallax_op(
         "out_bf16",
         "scratch",
         "lru_scratch",
+        "cpu_scratch",
     ),
 )
 def _ergo_exlr8_ep8_decode_lru_op(
@@ -1071,9 +1159,12 @@ def _ergo_exlr8_ep8_decode_lru_op(
     slot_to_expert: torch.Tensor,
     slot_stamp: torch.Tensor,
     lru_clock: torch.Tensor,
+    pinned_mask: torch.Tensor | None,
+    sensitivity_row: torch.Tensor | None,
     out_bf16: torch.Tensor,
     scratch: list[torch.Tensor],
     lru_scratch: list[torch.Tensor],
+    cpu_scratch: list[torch.Tensor],
     num_global_experts: int,
     num_local_experts: int,
     static_hot: int,
@@ -1092,6 +1183,14 @@ def _ergo_exlr8_ep8_decode_lru_op(
     ksplit_up: int,
     ksplit_dn: int,
     quant_cap: float,
+    layer_idx: int,
+    ep_rank: int,
+    overflow_max: int,
+    a_gpu: float,
+    b_gpu: float,
+    a_cpu: float,
+    b_cpu: float,
+    sync_us: float,
 ) -> None:
     from .ergo_tfq5_ep8_sm89 import launch as launch_ep8, load_ep8_functions
 
@@ -1125,6 +1224,7 @@ def _ergo_exlr8_ep8_decode_lru_op(
                 ctypes.c_uint32(static_hot),
                 ctypes.c_uint32(max_slots),
                 ctypes.c_int32(allow_evict),
+                ctypes.c_uint64(_ptr(pinned_mask)),
             ],
         )
         u4_up = int(up_bytes) // 16
@@ -1156,6 +1256,12 @@ def _ergo_exlr8_ep8_decode_lru_op(
         max_ksplit=max_ksplit,
         fp8_only=fp8_only,
     )
+    cpu_mailbox = cpu_scratch[0] if len(cpu_scratch) >= 4 else None
+    cpu_seq_dev = cpu_scratch[1] if len(cpu_scratch) >= 4 else None
+    cpu_cold_meta = cpu_scratch[2] if len(cpu_scratch) >= 4 else None
+    cpu_cold_tok_ids = cpu_scratch[3] if len(cpu_scratch) >= 4 else None
+    route_log_counts = cpu_scratch[4] if len(cpu_scratch) >= 5 else None
+    hot_masks_table = cpu_scratch[5] if len(cpu_scratch) >= 6 else None
     run_exlr8_ep8_moe(
         hidden,
         topk_ids,
@@ -1190,6 +1296,21 @@ def _ergo_exlr8_ep8_decode_lru_op(
         ksplit_up=int(ksplit_up),
         ksplit_dn=int(ksplit_dn),
         quant_cap=float(quant_cap),
+        cpu_mailbox=cpu_mailbox,
+        cpu_seq_dev=cpu_seq_dev,
+        cpu_cold_meta=cpu_cold_meta,
+        cpu_cold_tok_ids=cpu_cold_tok_ids,
+        layer_idx=int(layer_idx),
+        ep_rank=int(ep_rank),
+        route_log_counts=route_log_counts,
+        sensitivity_row=sensitivity_row,
+        hot_masks_table=hot_masks_table,
+        overflow_max=int(overflow_max),
+        a_gpu=float(a_gpu),
+        b_gpu=float(b_gpu),
+        a_cpu=float(a_cpu),
+        b_cpu=float(b_cpu),
+        sync_us=float(sync_us),
     )
 
 
@@ -1216,9 +1337,12 @@ def _fake_ergo_exlr8_ep8_decode_lru_op(
     slot_to_expert,
     slot_stamp,
     lru_clock,
+    pinned_mask,
+    sensitivity_row,
     out_bf16,
     scratch,
     lru_scratch,
+    cpu_scratch,
     num_global_experts,
     num_local_experts,
     static_hot,
@@ -1237,6 +1361,14 @@ def _fake_ergo_exlr8_ep8_decode_lru_op(
     ksplit_up,
     ksplit_dn,
     quant_cap,
+    layer_idx,
+    ep_rank,
+    overflow_max,
+    a_gpu,
+    b_gpu,
+    a_cpu,
+    b_cpu,
+    sync_us,
 ) -> None:
     return None
 
@@ -1352,6 +1484,15 @@ class PreparedExlr8Ep8RoutedExperts:
         self.lfu_min_tenure = int(os.environ.get("FLARE_ERGO_EP8_LFU_MIN_TENURE", "2") or "2")
         self.lfu_admit_threshold = int(os.environ.get("FLARE_ERGO_EP8_LFU_ADMIT_THRESHOLD", "2") or "2")
         self.d2d_seed_cap = int(os.environ.get("FLARE_ERGO_EP8_D2D_SEED_CAP", "16") or "16")
+        (
+            self.cpu_overflow_max,
+            self.cpu_a_gpu,
+            self.cpu_b_gpu,
+            self.cpu_a_cpu,
+            self.cpu_b_cpu,
+            self.cpu_sync_us,
+        ) = _resolve_cpu_moe_overflow_cfg()
+        self.moe_layer_idx = max(0, int(getattr(experts, "layer_index", 1)) - 1)
 
         no_evict_min = int(os.environ.get("FLARE_ERGO_TFQ5_NO_EVICT_MIN_TOKENS", "96") or "96")
         if self.max_tokens >= no_evict_min and no_evict_min > 0:
@@ -1503,6 +1644,7 @@ class PreparedExlr8Ep8RoutedExperts:
             ex.last_seen,
             ex.slot_born,
             ex.lfu_meta,
+            getattr(ex, "pinned_mask", None),
             d2d_scratch,
             self.e_local,
             self.max_slots,
@@ -1600,8 +1742,29 @@ class PreparedExlr8Ep8RoutedExperts:
                 )
             out_bf16 = out if out is not None else torch.empty((self.max_tokens, self.hidden), dtype=torch.bfloat16, device=hidden.device)
             scratch = self._alloc_scratch(hidden.device)
+            pinned_mask = getattr(ex, "pinned_mask", None)
+            sensitivity_row = getattr(ex, "sensitivity_row", None)
+            # Decode-only CPU hybrid mailbox binding (T <= 128; prefill always stays GPU-only!).
+            cpu_scratch: list[torch.Tensor] = []
+            if (
+                self.max_tokens <= 128
+                and self.eff_mode in ("dec_fp16", "dec_fp8")
+                and getattr(ex, "cpu_mailbox", None) is not None
+                and getattr(ex, "cpu_seq_dev", None) is not None
+                and getattr(ex, "cpu_cold_meta", None) is not None
+                and getattr(ex, "cpu_cold_tok_ids", None) is not None
+            ):
+                cpu_scratch = [ex.cpu_mailbox, ex.cpu_seq_dev, ex.cpu_cold_meta, ex.cpu_cold_tok_ids]
+                if getattr(ex, "route_log_counts", None) is not None:
+                    cpu_scratch.append(ex.route_log_counts)
+                    if getattr(ex, "cpu_hot_masks", None) is not None:
+                        cpu_scratch.append(ex.cpu_hot_masks)
             if self.parallax_lfu:
                 lfu_scratch = self._alloc_lfu_scratch(hidden.device)
+                eff_max_promote = int(self.lfu_max_promote)
+                eff_admit = int(self.lfu_admit_threshold)
+                if cpu_scratch:
+                    eff_max_promote, eff_admit = resolve_cpu_moe_promote_cfg(eff_max_promote, eff_admit)
                 _ergo_exlr8_ep8_decode_parallax_op(
                     hidden,
                     ids,
@@ -1629,9 +1792,12 @@ class PreparedExlr8Ep8RoutedExperts:
                     ex.cooldown,
                     ex.lfu_meta,
                     ex.layer_epoch,
+                    pinned_mask,
+                    sensitivity_row,
                     out_bf16,
                     scratch,
                     lfu_scratch,
+                    cpu_scratch,
                     int(ex.num_global_experts),
                     self.e_local,
                     self.max_slots,
@@ -1641,11 +1807,11 @@ class PreparedExlr8Ep8RoutedExperts:
                     self.bits_dn,
                     self.codebook,
                     int(self.k_spare),
-                    int(self.lfu_max_promote),
+                    eff_max_promote,
                     int(self.lfu_reset_window),
                     int(self.lfu_cooldown),
                     int(self.lfu_min_tenure),
-                    int(self.lfu_admit_threshold),
+                    eff_admit,
                     self.eps,
                     self.extra_scale,
                     self.eff_mode,
@@ -1654,6 +1820,14 @@ class PreparedExlr8Ep8RoutedExperts:
                     self.eff_ksplit_up,
                     self.eff_ksplit_dn,
                     self.quant_cap,
+                    int(self.moe_layer_idx),
+                    int(getattr(ex, "ep_rank", 0)),
+                    int(self.cpu_overflow_max),
+                    float(self.cpu_a_gpu),
+                    float(self.cpu_b_gpu),
+                    float(self.cpu_a_cpu),
+                    float(self.cpu_b_cpu),
+                    float(self.cpu_sync_us),
                 )
                 return out_bf16
             lru_scratch = [
@@ -1683,9 +1857,12 @@ class PreparedExlr8Ep8RoutedExperts:
                 ex.slot_to_expert,
                 ex.slot_stamp,
                 ex.lru_clock,
+                pinned_mask,
+                sensitivity_row,
                 out_bf16,
                 scratch,
                 lru_scratch,
+                cpu_scratch,
                 int(ex.num_global_experts),
                 self.e_local,
                 int(getattr(ex, "static_hot", 0)),
@@ -1704,6 +1881,14 @@ class PreparedExlr8Ep8RoutedExperts:
                 self.eff_ksplit_up,
                 self.eff_ksplit_dn,
                 self.quant_cap,
+                int(self.moe_layer_idx),
+                int(getattr(ex, "ep_rank", 0)),
+                int(self.cpu_overflow_max),
+                float(self.cpu_a_gpu),
+                float(self.cpu_b_gpu),
+                float(self.cpu_a_cpu),
+                float(self.cpu_b_cpu),
+                float(self.cpu_sync_us),
             )
             return out_bf16
 

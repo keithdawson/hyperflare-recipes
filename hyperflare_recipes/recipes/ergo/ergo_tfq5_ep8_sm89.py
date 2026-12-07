@@ -2025,6 +2025,7 @@ def _ergo_ep8_prefill_d2d_install_op(
             ctypes.c_uint32(max_slots),
             ctypes.c_uint32(k_spare),
             ctypes.c_uint32(d2d_seed_cap),
+            ctypes.c_uint64(0),
         ],
     )
     launch(
@@ -2282,6 +2283,7 @@ def _ergo_ep8_decode_op(
                 ctypes.c_uint32(static_hot),
                 ctypes.c_uint32(max_slots),
                 ctypes.c_int32(allow_evict),
+                ctypes.c_uint64(0),
             ],
         )
         u4_per_expert = int(vram_w_packed.shape[1]) // 4
@@ -2463,6 +2465,7 @@ def _ergo_ep8_decode_parallax_op(
             ctypes.c_uint32(cooldown_steps),
             ctypes.c_uint32(min_tenure),
             ctypes.c_uint32(admit_threshold),
+            ctypes.c_uint64(0),
         ],
     )
 

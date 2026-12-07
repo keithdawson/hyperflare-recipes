@@ -641,6 +641,10 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
             identity_payload["ergo_fused_router_split_k"] = os.getenv("FLARE_ERGO_FUSED_ROUTER_SPLIT_K", "4")
             identity_payload["skip_l63_nonterm"] = os.getenv("FLARE_ERGO_SKIP_L63_NONTERM", "1")
             identity_payload["prefill_chunk_size"] = int(config.prefill_chunk_size)
+            if getattr(weights, "cpu_mailbox", None) is not None:
+                identity_payload["exl3_cpu_moe_hybrid"] = True
+            if getattr(weights, "pin_file_sha256", None):
+                identity_payload["exl3_pin_file_sha256"] = str(weights.pin_file_sha256)
         elif weights.config.expert_quantization == "exlr8":
             exlr8_layers = [
                 (i, layer.feed_forward.experts)
