@@ -44,6 +44,16 @@ from flashinfer.experimental.b12x.moe._shared.kernels.exlr8_sm89.ergo_exlr8_ep8_
     max_tasks_bound,
     select_default_plan as _upstream_select_default_plan,
 )
+from .ergo_tfq5_ep8_sm89 import (
+    EP8_PLAN_ALL_E2S_OFF,
+    EP8_PLAN_BUF_INTS,
+    EP8_PLAN_FILL_DST_OFF,
+    EP8_PLAN_FILL_SRC_OFF,
+    EP8_PLAN_NUM_A_OFF,
+    EP8_PLAN_NUM_FILL_OFF,
+    EP8_PLAN_STAGE_A_DST_OFF,
+    EP8_PLAN_STAGE_A_SRC_OFF,
+)
 
 __all__ = [
     "ERGO_RMS_EPS",
@@ -364,9 +374,9 @@ def _ergo_exlr8_ep8_dyn_prefetch_all_op(
             [
                 ctypes.c_uint64(_ptr(host_t)),
                 ctypes.c_uint64(_ptr(vram_t)),
-                ctypes.c_uint64(pbase + 640 * 4),
-                ctypes.c_uint64(pbase + 704 * 4),
-                ctypes.c_uint64(pbase + 1088 * 4),
+                ctypes.c_uint64(pbase + EP8_PLAN_FILL_SRC_OFF * 4),
+                ctypes.c_uint64(pbase + EP8_PLAN_FILL_DST_OFF * 4),
+                ctypes.c_uint64(pbase + EP8_PLAN_NUM_FILL_OFF * 4),
                 ctypes.c_uint64(u4),
             ],
         )
@@ -386,9 +396,9 @@ def _ergo_exlr8_ep8_dyn_prefetch_all_op(
                 [
                     ctypes.c_uint64(_ptr(host_t)),
                     ctypes.c_uint64(_ptr(stage_t)),
-                    ctypes.c_uint64(pbase + 768 * 4),
-                    ctypes.c_uint64(pbase + 832 * 4),
-                    ctypes.c_uint64(pbase + 1089 * 4),
+                    ctypes.c_uint64(pbase + EP8_PLAN_STAGE_A_SRC_OFF * 4),
+                    ctypes.c_uint64(pbase + EP8_PLAN_STAGE_A_DST_OFF * 4),
+                    ctypes.c_uint64(pbase + EP8_PLAN_NUM_A_OFF * 4),
                     ctypes.c_uint64(u4),
                 ],
             )
@@ -1412,7 +1422,7 @@ class PreparedExlr8Ep8RoutedExperts:
         """Plan dynamic LRU and H2D-copy all staged cold experts into dual-view ``stage_buf``."""
         ex = self.experts
         stage_cap = self._dyn_stage_cap(stage_buf)
-        plan_buf = torch.empty((1536,), dtype=torch.int32, device=dep.device)
+        plan_buf = torch.empty((EP8_PLAN_BUF_INTS,), dtype=torch.int32, device=dep.device)
         tok = torch.empty((1,), dtype=torch.int32, device=dep.device)
         _ergo_exlr8_ep8_dyn_prefetch_all_op(
             dep,
@@ -1472,7 +1482,7 @@ class PreparedExlr8Ep8RoutedExperts:
         if not self.d2d_install or self.experts.prefill_freq is None:
             return
         ex = self.experts
-        stage_all_e2s = dyn_plan_buf[1024 : 1024 + self.e_local]
+        stage_all_e2s = dyn_plan_buf[EP8_PLAN_ALL_E2S_OFF : EP8_PLAN_ALL_E2S_OFF + self.e_local]
         d2d_scratch = [
             torch.empty((self.e_local,), dtype=torch.int32, device=dep.device),
             torch.empty((self.e_local,), dtype=torch.int32, device=dep.device),
@@ -1514,9 +1524,9 @@ class PreparedExlr8Ep8RoutedExperts:
         accum_freq: bool = False,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Elastic-safe single-pass 32-expert MoE: VRAM + dual-view stage_buf + host zero-copy."""
+        """Elastic-safe single-pass full-EP MoE: VRAM + dual-view stage_buf + host zero-copy."""
         ex = self.experts
-        all_e2s = dyn_plan_buf[1024 : 1024 + self.e_local]
+        all_e2s = dyn_plan_buf[EP8_PLAN_ALL_E2S_OFF : EP8_PLAN_ALL_E2S_OFF + self.e_local]
         if accum_freq:
             self.accum_prefill_freq(ids, valid_tokens, reset=False)
         out_bf16 = out if out is not None else torch.empty((self.max_tokens, self.hidden), dtype=torch.bfloat16, device=hidden.device)

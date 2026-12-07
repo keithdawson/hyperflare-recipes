@@ -6503,7 +6503,7 @@ extern "C" __global__ __launch_bounds__(64, 2) void ep8_prefill_d2d_install_plan
         }
     }
 
-    // Select top live_cap experts (num_local_experts <= 32, O(E_l * live_cap) <= 736 ops in registers!)
+    // Select top live_cap experts (num_local_experts <= 64, O(E_l * live_cap) in registers!)
     uint32_t picked = 0u;
     for (uint32_t k = 0u; k < live_cap && k < num_local_experts; ++k) {
         uint64_t best_k = 0ull;

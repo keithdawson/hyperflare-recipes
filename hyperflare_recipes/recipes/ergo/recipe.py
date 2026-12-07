@@ -30,8 +30,15 @@ DSPARK_WEIGHT_BYTES = 6_476_228_114
 SAMPLING_DEFAULTS = SamplingDefaults(temperature=1.0, top_p=0.99, top_k=-1)
 
 
-def _exl3_mcg_env_slots(num_local_experts: int) -> tuple[int, int]:
-    """Pure-Python (torch-free) slot resolver mirroring exlr8_loader.resolve_exl3_elastic_slots."""
+def _exl3_mcg_env_slots(num_local_experts: int, *, clamp: bool = False) -> tuple[int, int]:
+    """Pure-Python (torch-free) slot resolver mirroring exlr8_loader.resolve_exl3_elastic_slots.
+
+    When ``clamp=True`` (used during ``_inspect_exl3_mcg_replacement`` before ``world_size`` is
+    known), out-of-range env values are clamped instead of raising so ``registry.resolve()``
+    never crashes if ``FLARE_ERGO_EXL3_HOT_SLOTS`` is unset while ``MIN_SLOTS`` targets EP4.
+    Strict validation still runs in ``ErgoParameters.adjust_weights_bytes()`` once ``world_size``
+    is known.
+    """
     raw_hot = (
         os.environ.get("FLARE_ERGO_EXL3_HOT_SLOTS", "").strip()
         or os.environ.get("FLARE_ERGO_EP8_MAX_SLOTS", "").strip()
@@ -46,12 +53,16 @@ def _exl3_mcg_env_slots(num_local_experts: int) -> tuple[int, int]:
         else min(num_local_experts, max(30, num_local_experts - 6))
     )
     max_slots = int(raw_hot) if raw_hot else default_hot
+    if clamp:
+        max_slots = max(2, min(num_local_experts, max_slots))
     default_min = (
         min(max_slots - 1, 12)
         if num_local_experts <= 32
         else min(max_slots - 1, max(12, (num_local_experts * 3) // 8))
     )
     min_slots = int(raw_min) if raw_min else default_min
+    if clamp:
+        min_slots = max(1, min(max_slots - 1, min_slots))
     if not (0 < max_slots <= num_local_experts):
         raise ValueError(f"FLARE_ERGO_EXL3_HOT_SLOTS={max_slots} must be in (0, {num_local_experts}]")
     if not (0 < min_slots < max_slots):
@@ -123,7 +134,8 @@ class ErgoParameters(RecipeParameters):
         draft_vram_bytes = (DSPARK_WEIGHT_BYTES // 2) if context.root.speculation is not None else 0
         expansion_bytes = int(context.checkpoint.expansion_bytes)
         non_routed_total = dense_vram_bytes + total_shared_fp8 + side_bytes + draft_vram_bytes + expansion_bytes
-        return per_gpu_routed_floor + (-(-non_routed_total // world_size))
+        subgroup_delta = adjusted - weights_bytes
+        return per_gpu_routed_floor + (-(-non_routed_total // world_size)) + subgroup_delta
 
 
 def prepare(
@@ -288,7 +300,7 @@ def _inspect_exl3_mcg_replacement(metadata: Path, replacement: Checkpoint) -> Ch
     up_slot_bytes = (inter * hidden * bits_up) // 8
     down_slot_bytes = (hidden * inter * bits_dn) // 8
     slot_bytes = up_slot_bytes + down_slot_bytes
-    _max_slots, min_slots = _exl3_mcg_env_slots(e_local)
+    _max_slots, min_slots = _exl3_mcg_env_slots(e_local, clamp=True)
 
     total_routed = num_moe * num_experts * slot_bytes
     vram_routed_floor = num_moe * inferred_ep * min_slots * slot_bytes

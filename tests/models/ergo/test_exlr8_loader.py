@@ -230,9 +230,9 @@ def test_exl3_ep4_sm120_contracts_and_planning_cpu(monkeypatch, tmp_path):
     assert EP8_PLAN_NUM_FILL_OFF >= EP8_PLAN_ALL_E2S_OFF + 64
     assert EP8_PLAN_NUM_B_OFF == EP8_PLAN_NUM_A_OFF + 1 < EP8_PLAN_BUF_INTS
 
-    # 3. Prefill r_cap scales with e_local/num_global (0.375 EP8 -> 0.750 EP4)
+    # 3. Prefill r_cap scales with e_local/num_global (0.375 EP8 -> 0.5625 EP4; 2.25x mean for e_local=64)
     assert default_prefill_r_cap(4096, 8, e_local=32, num_global=256) == 12288
-    assert default_prefill_r_cap(4096, 8, e_local=64, num_global=256) == 24576
+    assert default_prefill_r_cap(4096, 8, e_local=64, num_global=256) == 18432
 
     # 4. EP4 Exlr8RoutedExpertsWeights satisfies is_full_ep / is_ep8 and band_quantum=1 Elastic VMM contract
     H, I = 256, 128
@@ -358,6 +358,56 @@ def test_exl3_ep4_sm120_contracts_and_planning_cpu(monkeypatch, tmp_path):
     # Routed floor = 63 * 24 * 20 MiB = 30.24 GiB/GPU + ~8.4 GiB non-expert/draft/expansion ~= 38.6 GiB/GPU
     assert 35 << 30 < plan_ep4.weights_bytes < 45 << 30
     assert plan_ep4.pages * 128 >= 2_500_000
+
+    # 6. Tolerant registry.resolve() when HOT_SLOTS is unset and MIN_SLOTS >= 30 (M4 regression guard)
+    monkeypatch.delenv("FLARE_ERGO_EXL3_HOT_SLOTS", raising=False)
+    monkeypatch.setenv("FLARE_ERGO_EXL3_MIN_SLOTS", "30")
+    resolved_unset_hot = registry.resolve(str(mia_dir), recipes=(ERGO_RECIPE,))
+    plan_unset_hot = planning.fit(ERGO_RECIPE, resolved_unset_hot.checkpoint, gpus_pandora, parameters=params, reserve_bytes=0)
+    assert plan_unset_hot.fits
+    assert plan_unset_hot.world_size == 4
+    # Routed floor = 63 * 30 * 20 MiB = 36.91 GiB/GPU + ~8.4 GiB non-expert/draft/expansion ~= 45.3 GiB/GPU
+    assert 42 << 30 < plan_unset_hot.weights_bytes < 52 << 30
+
+
+def test_ep8_plan_buf_cuda_offsets_match_python_constants():
+    """Parse ergo_tfq5_ep8_sm89.cu plan_buf offsets and assert 1:1 match with Python EP8_PLAN_* constants."""
+    import pathlib
+    import re
+    from hyperflare_recipes.recipes.ergo import ergo_tfq5_ep8_sm89 as tfq5
+
+    cu_path = pathlib.Path(tfq5.__file__).with_suffix(".cu")
+    text = cu_path.read_text(encoding="utf-8")
+    ptr_expected = {
+        "pass1_g2l": 0,
+        "pass2_g2l": 256,
+        "pass1_e2s": tfq5.EP8_PLAN_PASS1_E2S_OFF,
+        "pass2_e2s": tfq5.EP8_PLAN_PASS2_E2S_OFF,
+        "fill_src": tfq5.EP8_PLAN_FILL_SRC_OFF,
+        "fill_dst": tfq5.EP8_PLAN_FILL_DST_OFF,
+        "stage_a_src": tfq5.EP8_PLAN_STAGE_A_SRC_OFF,
+        "stage_a_dst": tfq5.EP8_PLAN_STAGE_A_DST_OFF,
+        "stage_b_src": tfq5.EP8_PLAN_STAGE_B_SRC_OFF,
+        "stage_b_dst": tfq5.EP8_PLAN_STAGE_B_DST_OFF,
+        "all_e2s": tfq5.EP8_PLAN_ALL_E2S_OFF,
+    }
+    found_ptrs = {
+        m.group(1): int(m.group(2))
+        for m in re.finditer(r"int32_t\*\s+(\w+)\s*=\s*plan_buf\s*\+\s*(\d+)\s*;", text)
+    }
+    assert found_ptrs == ptr_expected, f"CUDA plan_buf pointer offsets mismatch: {found_ptrs} != {ptr_expected}"
+
+    cnt_expected = {
+        "n_fill": tfq5.EP8_PLAN_NUM_FILL_OFF,
+        "n_a": tfq5.EP8_PLAN_NUM_A_OFF,
+        "n_b": tfq5.EP8_PLAN_NUM_B_OFF,
+    }
+    found_cnts = {
+        m.group(2): int(m.group(1))
+        for m in re.finditer(r"plan_buf\[(\d+)\]\s*=\s*static_cast<int32_t>\((\w+)\)\s*;", text)
+    }
+    assert found_cnts == cnt_expected, f"CUDA plan_buf count offsets mismatch: {found_cnts} != {cnt_expected}"
+    assert max(found_cnts.values()) < tfq5.EP8_PLAN_BUF_INTS
 
 
 @pytest.mark.skipif(not HAS_EXLR8, reason="Set ERGO_EXLR8_MODEL_DIR to an EXLR8 checkpoint directory")
