@@ -5698,21 +5698,22 @@ extern "C" __global__ __launch_bounds__(256, 2) void ep8_decode_lru_gather(
     }
 }
 
-// Dynamic Full-LRU Prefill Staging Planner (v5b-EP8):
-// Packs all 13 planning slices into a single 1024-int32 scratch tensor plan_buf:
-//   [  0..255]: pass1_g2l  (resident VRAM local expert id or -1)
-//   [256..511]: pass2_g2l  (staged cold local expert id or -1)
-//   [512..543]: pass1_e2s  (VRAM slot 0..max_slots-1 or -1)
-//   [544..575]: pass2_e2s  (stage_buf slot 0..stage_cap-1 or -1)
-//   [576..607]: fill_src   (cold-boot fill host index)
-//   [608..639]: fill_dst   (cold-boot fill vram slot)
-//   [640..671]: stage_a_src
-//   [672..703]: stage_a_dst
-//   [704..735]: stage_b_src
-//   [736..767]: stage_b_dst
-//   [768]:      num_fill
-//   [769]:      num_a
-//   [770]:      num_b
+// Dynamic Full-LRU Prefill Staging Planner (v5b-EP8 / EP4-safe MAX_LOCAL_EXPERTS=64):
+// Packs all 13 planning slices into a single 1536-int32 scratch tensor plan_buf:
+//   [   0.. 255]: pass1_g2l   (resident VRAM local expert id or -1)
+//   [ 256.. 511]: pass2_g2l   (staged cold local expert id or -1)
+//   [ 512.. 575]: pass1_e2s   (VRAM slot 0..max_slots-1 or -1; up to 64 local experts)
+//   [ 576.. 639]: pass2_e2s   (stage_buf slot 0..stage_cap-1 or -1)
+//   [ 640.. 703]: fill_src    (cold-boot fill host index)
+//   [ 704.. 767]: fill_dst    (cold-boot fill vram slot)
+//   [ 768.. 831]: stage_a_src
+//   [ 832.. 895]: stage_a_dst
+//   [ 896.. 959]: stage_b_src
+//   [ 960..1023]: stage_b_dst
+//   [1024..1087]: all_e2s     (combined VRAM >=0 / stage <=-2 / host -1 map)
+//   [1088]:       num_fill
+//   [1089]:       num_a
+//   [1090]:       num_b
 extern "C" __global__ __launch_bounds__(256, 2) void ep8_prefill_stage_plan(
     const int32_t* __restrict__ global_to_local,   // [num_global_experts]
     const int32_t* __restrict__ active_slots_ptr,  // [1] or nullptr (Elastic VMM)
@@ -5720,7 +5721,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void ep8_prefill_stage_plan(
     int32_t* __restrict__ slot_to_expert,          // [max_slots] in-out
     int64_t* __restrict__ slot_stamp,              // [max_slots] in-out
     int64_t* __restrict__ lru_clock,               // [1] in-out
-    int32_t* __restrict__ plan_buf,                // [1024] out
+    int32_t* __restrict__ plan_buf,                // [1536] out
     uint32_t num_global_experts,
     uint32_t num_local_experts,
     uint32_t max_slots,
@@ -5732,14 +5733,14 @@ extern "C" __global__ __launch_bounds__(256, 2) void ep8_prefill_stage_plan(
     int32_t* pass1_g2l   = plan_buf + 0;
     int32_t* pass2_g2l   = plan_buf + 256;
     int32_t* pass1_e2s   = plan_buf + 512;
-    int32_t* pass2_e2s   = plan_buf + 544;
-    int32_t* all_e2s     = plan_buf + 800;
-    int32_t* fill_src    = plan_buf + 576;
-    int32_t* fill_dst    = plan_buf + 608;
-    int32_t* stage_a_src = plan_buf + 640;
-    int32_t* stage_a_dst = plan_buf + 672;
-    int32_t* stage_b_src = plan_buf + 704;
-    int32_t* stage_b_dst = plan_buf + 736;
+    int32_t* pass2_e2s   = plan_buf + 576;
+    int32_t* fill_src    = plan_buf + 640;
+    int32_t* fill_dst    = plan_buf + 704;
+    int32_t* stage_a_src = plan_buf + 768;
+    int32_t* stage_a_dst = plan_buf + 832;
+    int32_t* stage_b_src = plan_buf + 896;
+    int32_t* stage_b_dst = plan_buf + 960;
+    int32_t* all_e2s     = plan_buf + 1024;
 
     if (tid == 0u) {
         uint32_t eff_slots = max_slots;
@@ -5833,9 +5834,9 @@ extern "C" __global__ __launch_bounds__(256, 2) void ep8_prefill_stage_plan(
                 all_e2s[le]   = -1;
             }
         }
-        plan_buf[768] = static_cast<int32_t>(n_fill);
-        plan_buf[769] = static_cast<int32_t>(n_a);
-        plan_buf[770] = static_cast<int32_t>(n_b);
+        plan_buf[1088] = static_cast<int32_t>(n_fill);
+        plan_buf[1089] = static_cast<int32_t>(n_a);
+        plan_buf[1090] = static_cast<int32_t>(n_b);
     }
     __syncthreads();
 
@@ -6438,7 +6439,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void ep8_prefill_accum_freq(
 //   - Primes TinyLFU freq_table, zeroes prefill_freq for next prompt, updates slot_stamp.
 extern "C" __global__ __launch_bounds__(64, 2) void ep8_prefill_d2d_install_plan(
     const int32_t* __restrict__ active_slots_ptr,
-    const int32_t* __restrict__ stage_all_e2s,      // [E_l] from plan_buf+800: >=0 VRAM, <=-2 stage, -1 host
+    const int32_t* __restrict__ stage_all_e2s,      // [E_l] from plan_buf+1024: >=0 VRAM, <=-2 stage, -1 host
     uint32_t* __restrict__ prefill_freq,            // [E_l] in-out (zeroed after seeding)
     int32_t* __restrict__ expert_to_slot,           // [E_l] in-out
     int32_t* __restrict__ slot_to_expert,           // [max_slots] in-out
@@ -6502,7 +6503,7 @@ extern "C" __global__ __launch_bounds__(64, 2) void ep8_prefill_d2d_install_plan
         }
     }
 
-    // Select top live_cap experts (num_local_experts <= 32, O(E_l * live_cap) <= 736 ops in registers!)
+    // Select top live_cap experts (num_local_experts <= 64, O(E_l * live_cap) in registers!)
     uint32_t picked = 0u;
     for (uint32_t k = 0u; k < live_cap && k < num_local_experts; ++k) {
         uint64_t best_k = 0ull;

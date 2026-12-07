@@ -71,7 +71,7 @@ include = ["hyperflare_recipes*"]
 "hyperflare_recipes.recipes.step5" = ["assets/*"]
 "hyperflare_recipes.recipes.muse_spark" = ["assets/*"]
 "hyperflare_recipes.recipes.minimax_m3" = ["assets/*"]
-"hyperflare_recipes.recipes.ergo" = ["assets/*"]
+"hyperflare_recipes.recipes.ergo" = ["assets/*", "*.cu"]
 
 [tool.pytest.ini_options]
 addopts = "--import-mode=importlib"

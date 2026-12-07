@@ -151,8 +151,18 @@ def resolve_exl3_elastic_slots(
         os.environ.get("FLARE_ERGO_EXL3_MIN_SLOTS", "").strip()
         or os.environ.get("FLARE_ERGO_EP8_MIN_SLOTS", "").strip()
     )
-    max_slots = int(raw_hot) if raw_hot else min(num_local_experts, 30)
-    min_slots = int(raw_min) if raw_min else min(max_slots - 1, 12)
+    default_hot = (
+        min(num_local_experts, 30)
+        if num_local_experts <= 32
+        else min(num_local_experts, max(30, num_local_experts - 6))
+    )
+    max_slots = int(raw_hot) if raw_hot else default_hot
+    default_min = (
+        min(max_slots - 1, 12)
+        if num_local_experts <= 32
+        else min(max_slots - 1, max(12, (num_local_experts * 3) // 8))
+    )
+    min_slots = int(raw_min) if raw_min else default_min
     if not (0 < max_slots <= num_local_experts):
         raise ValueError(f"FLARE_ERGO_EXL3_HOT_SLOTS={max_slots} must be in (0, {num_local_experts}]")
     if not (0 < min_slots < max_slots):
@@ -534,10 +544,12 @@ def resolve_exlr8_topology(
     if not raw:
         if world_size == 8 and num_experts % 8 == 0:
             return ("ep8", 8, 1)
+        if world_size == 4 and num_experts % 4 == 0:
+            return ("ep", 4, 1)
         if world_size == 8 and num_experts % 2 == 0:
             return ("ep2tp4", 2, 4)
         return ("tp", 1, world_size)
-    if raw in ("ep8", "ep"):
+    if raw in ("ep8", "ep4", "ep"):
         if num_experts % world_size != 0:
             raise ValueError(f"EP{world_size} requires num_experts divisible by world_size={world_size}, got E={num_experts}")
         return ("ep8" if world_size == 8 else "ep", world_size, 1)
@@ -866,8 +878,14 @@ class Exlr8RoutedExpertsWeights:
         return self.bits is not None or (self.bits_up is not None and self.bits_dn is not None)
 
     @property
+    def is_full_ep(self) -> bool:
+        """True for full expert-parallel sharding (tp_size == 1, ep_size > 1, e_local <= 64), e.g. EP4 or EP8."""
+        return self.ep_size > 1 and self.tp_size == 1 and self.num_local_experts <= 64
+
+    @property
     def is_ep8(self) -> bool:
-        return self.ep_size == 8 and self.tp_size == 1
+        """True for full expert-parallel EXLR8/EXL3 (EP8 or EP4, tp_size == 1, e_local <= 64)."""
+        return self.is_full_ep
 
     @property
     def is_ep2tp4(self) -> bool:
