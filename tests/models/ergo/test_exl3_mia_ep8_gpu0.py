@@ -490,7 +490,7 @@ def test_mia_exl3_wave2_m05_m03_e11_and_cudagraph():
     ex.w_dn[12:].fill_(0xA5)
     pb, tk = prep_cg.start_dyn_prefetch_all(x_cg, stage_buf_21)
     ep8_ce_prefetch_join(x_cg, tk, stage_buf_21)
-    all_e2s = pb[800:832].cpu().tolist()
+    all_e2s = pb[1024 : 1024 + 32].cpu().tolist()
     n_vram = sum(1 for v in all_e2s if v >= 0)
     n_stage = sum(1 for v in all_e2s if v <= -2)
     n_host = sum(1 for v in all_e2s if v == -1)

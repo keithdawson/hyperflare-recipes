@@ -489,7 +489,11 @@ class ModelWeights:
             up_slot_bytes=up_slot_bytes,
             down_slot_bytes=down_slot_bytes,
         )
-        stage_slots = resolve_exl3_stage_slots(num_local_experts=e_local, max_slots=max_slots)
+        stage_slots = resolve_exl3_stage_slots(
+            num_local_experts=e_local,
+            max_slots=max_slots,
+            min_slots=elastic_min_slots,
+        )
 
         use_row_fp8_dense = (dev.type == "cuda") and (
             os.environ.get("FLARE_ERGO_ROW_FP8_DENSE", "1").strip().lower() not in ("0", "false", "no", "off")

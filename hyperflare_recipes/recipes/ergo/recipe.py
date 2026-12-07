@@ -30,12 +30,100 @@ DSPARK_WEIGHT_BYTES = 6_476_228_114
 SAMPLING_DEFAULTS = SamplingDefaults(temperature=1.0, top_p=0.99, top_k=-1)
 
 
+def _exl3_mcg_env_slots(num_local_experts: int) -> tuple[int, int]:
+    """Pure-Python (torch-free) slot resolver mirroring exlr8_loader.resolve_exl3_elastic_slots."""
+    raw_hot = (
+        os.environ.get("FLARE_ERGO_EXL3_HOT_SLOTS", "").strip()
+        or os.environ.get("FLARE_ERGO_EP8_MAX_SLOTS", "").strip()
+    )
+    raw_min = (
+        os.environ.get("FLARE_ERGO_EXL3_MIN_SLOTS", "").strip()
+        or os.environ.get("FLARE_ERGO_EP8_MIN_SLOTS", "").strip()
+    )
+    default_hot = (
+        min(num_local_experts, 30)
+        if num_local_experts <= 32
+        else min(num_local_experts, max(30, num_local_experts - 6))
+    )
+    max_slots = int(raw_hot) if raw_hot else default_hot
+    default_min = (
+        min(max_slots - 1, 12)
+        if num_local_experts <= 32
+        else min(max_slots - 1, max(12, (num_local_experts * 3) // 8))
+    )
+    min_slots = int(raw_min) if raw_min else default_min
+    if not (0 < max_slots <= num_local_experts):
+        raise ValueError(f"FLARE_ERGO_EXL3_HOT_SLOTS={max_slots} must be in (0, {num_local_experts}]")
+    if not (0 < min_slots < max_slots):
+        raise ValueError(f"FLARE_ERGO_EXL3_MIN_SLOTS={min_slots} must be in (0, {max_slots})")
+    return max_slots, min_slots
+
+
+def _is_exl3_mcg_checkpoint_metadata(checkpoint: Checkpoint) -> tuple[bool, dict | None]:
+    """Detect Mia EXL3 mcg checkpoints without importing PyTorch."""
+    repo = Path(checkpoint.repository)
+    cfg_path = repo / "config.json"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text())
+            quant = cfg.get("quantization_config")
+            if (
+                isinstance(quant, dict)
+                and quant.get("quant_method") == "exl3"
+                and str(quant.get("codebook", "")).strip().lower() == "mcg"
+            ):
+                return True, cfg
+        except (OSError, ValueError):
+            pass
+    if checkpoint.alias == "ergo-exl3-mia":
+        return True, None
+    return False, None
+
+
 @dataclass(frozen=True)
 class ErgoParameters(RecipeParameters):
     """Preparation parameters for Amazon-FMR/Ergo checkpoints."""
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
+
+    def adjust_weights_bytes(self, weights_bytes: int, context) -> int:
+        adjusted = super().adjust_weights_bytes(weights_bytes, context)
+        world_size = int(context.world_size)
+        is_exl3_mcg, cfg = _is_exl3_mcg_checkpoint_metadata(context.checkpoint)
+        if not is_exl3_mcg or world_size <= 0:
+            return adjusted
+        num_layers = int(cfg["num_hidden_layers"]) if cfg else 64
+        num_dense = int(cfg.get("num_dense_blocks", 1)) if cfg else 1
+        num_moe = max(0, num_layers - num_dense)
+        num_experts = int(cfg["num_experts"]) if cfg else 256
+        if num_experts % world_size != 0:
+            return adjusted
+        hidden = int(cfg["hidden_size"]) if cfg else 8192
+        inter = int(cfg["moe_intermediate_size"]) if cfg else 4096
+        shared_inter = int(cfg["shared_intermediate_size"]) if cfg else 8192
+        vocab = int(cfg["vocab_size"]) if cfg else 262144
+        quant = (cfg.get("quantization_config") or {}) if cfg else {}
+        bpp = quant.get("bits_per_projection") or {}
+        bits_up = int(bpp.get("up_proj", 2))
+        bits_dn = int(bpp.get("down_proj", 3))
+
+        e_local = num_experts // world_size
+        slot_bytes = ((inter * hidden * bits_up) // 8) + ((hidden * inter * bits_dn) // 8)
+        _max_slots, min_slots = _exl3_mcg_env_slots(e_local)
+        per_gpu_routed_floor = num_moe * min_slots * slot_bytes
+
+        total_shared_fp8 = num_moe * 2 * hidden * shared_inter
+        side_bytes = num_moe * (world_size * hidden * 2 + num_experts * (inter * 4 + hidden * 2 + hidden * 4))
+        use_host_emb = os.environ.get("FLARE_ERGO_HOST_EMBEDDING", "1").strip().lower() not in (
+            "0", "false", "no", "off",
+        )
+        emb_fp32_bytes = vocab * hidden * 4
+        dense_vram_bytes = 14_600_000_000 + (0 if use_host_emb else emb_fp32_bytes)
+        draft_vram_bytes = (DSPARK_WEIGHT_BYTES // 2) if context.root.speculation is not None else 0
+        expansion_bytes = int(context.checkpoint.expansion_bytes)
+        non_routed_total = dense_vram_bytes + total_shared_fp8 + side_bytes + draft_vram_bytes + expansion_bytes
+        return per_gpu_routed_floor + (-(-non_routed_total // world_size))
 
 
 def prepare(
@@ -176,8 +264,6 @@ def _inspect_exlr8_replacement(metadata: Path, replacement: Checkpoint) -> Check
 
 
 def _inspect_exl3_mcg_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint:
-    from .exlr8_loader import resolve_exl3_elastic_slots
-
     cfg = json.loads((metadata / "config.json").read_text())
     num_layers = int(cfg["num_hidden_layers"])
     num_dense = int(cfg.get("num_dense_blocks", 1))
@@ -191,21 +277,24 @@ def _inspect_exl3_mcg_replacement(metadata: Path, replacement: Checkpoint) -> Ch
     bits_up = int(bpp.get("up_proj", 2))
     bits_dn = int(bpp.get("down_proj", 3))
 
-    e_local = num_experts // 8
+    # world_size is not yet known during registry.resolve(); infer EP4 vs EP8 if HOT_SLOTS > num_experts // 8.
+    # Exact per-GPU sizing for the selected world_size is finalized in ErgoParameters.adjust_weights_bytes().
+    raw_hot = (
+        os.environ.get("FLARE_ERGO_EXL3_HOT_SLOTS", "").strip()
+        or os.environ.get("FLARE_ERGO_EP8_MAX_SLOTS", "").strip()
+    )
+    inferred_ep = 4 if (raw_hot and int(raw_hot) > num_experts // 8 and num_experts % 4 == 0) else 8
+    e_local = num_experts // inferred_ep
     up_slot_bytes = (inter * hidden * bits_up) // 8
     down_slot_bytes = (hidden * inter * bits_dn) // 8
     slot_bytes = up_slot_bytes + down_slot_bytes
-    _max_slots, min_slots = resolve_exl3_elastic_slots(
-        num_local_experts=e_local,
-        up_slot_bytes=up_slot_bytes,
-        down_slot_bytes=down_slot_bytes,
-    )
+    _max_slots, min_slots = _exl3_mcg_env_slots(e_local)
 
     total_routed = num_moe * num_experts * slot_bytes
-    vram_routed_floor = num_moe * 8 * min_slots * slot_bytes
+    vram_routed_floor = num_moe * inferred_ep * min_slots * slot_bytes
     total_shared_fp8 = num_moe * 2 * hidden * shared_inter
     # Per-layer F16 side vectors (suh_in, svh_up, suh_dn, svh_dn) + F32 out_norm
-    side_bytes = num_moe * (8 * hidden * 2 + num_experts * (inter * 4 + hidden * 2 + hidden * 4))
+    side_bytes = num_moe * (inferred_ep * hidden * 2 + num_experts * (inter * 4 + hidden * 2 + hidden * 4))
 
     use_host_emb = os.environ.get("FLARE_ERGO_HOST_EMBEDDING", "1").strip().lower() not in ("0", "false", "no", "off")
     emb_fp32_bytes = int(cfg["vocab_size"]) * hidden * 4

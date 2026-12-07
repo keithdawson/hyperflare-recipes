@@ -81,6 +81,23 @@ def _find_nvcc() -> str:
     which = shutil.which("nvcc")
     if which:
         candidates.append(Path(which))
+    try:
+        import importlib.util
+        import sysconfig
+
+        search_roots: list[Path] = []
+        spec = importlib.util.find_spec("nvidia")
+        if spec is not None and spec.submodule_search_locations:
+            search_roots.extend(Path(p) for p in spec.submodule_search_locations)
+        for key in ("platlib", "purelib"):
+            p = sysconfig.get_paths().get(key)
+            if p:
+                search_roots.append(Path(p) / "nvidia")
+        for root in search_roots:
+            candidates.append(root / "cu13" / "bin" / "nvcc")
+            candidates.append(root / "cuda_nvcc" / "bin" / "nvcc")
+    except Exception:
+        pass
     candidates.append(Path("/usr/local/cuda/bin/nvcc"))
     for cand in candidates:
         if cand.is_file() and os.access(cand, os.X_OK):
@@ -97,7 +114,7 @@ def compile_ergo_tfq5_cubin(capability: tuple[int, int] = (8, 9)) -> bytes:
     src_bytes = _SOURCE.read_bytes()
     nvcc = _find_nvcc()
     ver = subprocess.run([nvcc, "--version"], check=True, capture_output=True, text=True).stdout
-    arch = f"sm_{capability[0]}{capability[1]}"
+    arch = f"sm_{capability[0]}{capability[1]}a" if capability >= (12, 0) else f"sm_{capability[0]}{capability[1]}"
     digest = hashlib.sha256(arch.encode() + b"\0" + ver.encode() + b"\0" + src_bytes).hexdigest()[:24]
 
     cache_root = Path(os.environ.get("B12X_SM89_CUBIN_CACHE", Path.home() / ".cache" / "b12x_sm89_cubins"))

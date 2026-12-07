@@ -170,6 +170,196 @@ def test_exlr8_and_exl3_contracts_synthetic_cpu(monkeypatch):
     assert (1, 5, 5) not in shapes and (1, 6, 6) not in shapes
 
 
+def test_exl3_ep4_sm120_contracts_and_planning_cpu(monkeypatch, tmp_path):
+    """Pure-CPU verification of Pandora 4x RTX PRO 6000 (EP4 / SM120) Mia EXL3 port."""
+    from flashinfer.experimental.b12x.moe._shared.kernels.exlr8_sm89.ergo_exlr8_ep8_sm89 import (
+        default_prefill_r_cap,
+    )
+    from hyperflare_recipes.recipes.ergo.ergo_tfq5_ep8_sm89 import (
+        EP8_PLAN_ALL_E2S_OFF,
+        EP8_PLAN_BUF_INTS,
+        EP8_PLAN_FILL_DST_OFF,
+        EP8_PLAN_FILL_SRC_OFF,
+        EP8_PLAN_NUM_A_OFF,
+        EP8_PLAN_NUM_B_OFF,
+        EP8_PLAN_NUM_FILL_OFF,
+        EP8_PLAN_PASS1_E2S_OFF,
+        EP8_PLAN_PASS2_E2S_OFF,
+        EP8_PLAN_STAGE_A_DST_OFF,
+        EP8_PLAN_STAGE_A_SRC_OFF,
+        EP8_PLAN_STAGE_B_DST_OFF,
+        EP8_PLAN_STAGE_B_SRC_OFF,
+    )
+    from hyperflare_recipes.recipes.ergo.exlr8_loader import (
+        Exlr8RoutedExpertsWeights,
+        resolve_exl3_elastic_slots,
+        resolve_exl3_stage_slots,
+    )
+
+    for var in (
+        "FLARE_ERGO_EXL3_HOT_SLOTS",
+        "FLARE_ERGO_EXL3_MIN_SLOTS",
+        "FLARE_ERGO_EP8_MAX_SLOTS",
+        "FLARE_ERGO_EP8_MIN_SLOTS",
+        "FLARE_ERGO_EXL3_STAGE_SLOTS",
+        "FLARE_ERGO_EXLR8_TOPOLOGY",
+        "FLARE_ERGO_EXLR8_PREFILL_RCAP_FRAC",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    # 1. Topology & slot scaling for EP4 (64 local experts/GPU)
+    assert resolve_exlr8_topology(4, 256) == ("ep", 4, 1)
+    assert resolve_exlr8_topology(4, 256, topology="ep4") == ("ep", 4, 1)
+    assert resolve_exl3_elastic_slots(num_local_experts=64, up_slot_bytes=8 << 20, down_slot_bytes=12 << 20) == (58, 24)
+    assert resolve_exl3_stage_slots(num_local_experts=64, max_slots=58, min_slots=24) == 41
+
+    # 2. Widened 64-stride plan_buf layout never overlaps for e_local=64
+    offsets = [
+        EP8_PLAN_PASS1_E2S_OFF,
+        EP8_PLAN_PASS2_E2S_OFF,
+        EP8_PLAN_FILL_SRC_OFF,
+        EP8_PLAN_FILL_DST_OFF,
+        EP8_PLAN_STAGE_A_SRC_OFF,
+        EP8_PLAN_STAGE_A_DST_OFF,
+        EP8_PLAN_STAGE_B_SRC_OFF,
+        EP8_PLAN_STAGE_B_DST_OFF,
+        EP8_PLAN_ALL_E2S_OFF,
+    ]
+    for a, b in zip(offsets, offsets[1:]):
+        assert b - a >= 64
+    assert EP8_PLAN_NUM_FILL_OFF >= EP8_PLAN_ALL_E2S_OFF + 64
+    assert EP8_PLAN_NUM_B_OFF == EP8_PLAN_NUM_A_OFF + 1 < EP8_PLAN_BUF_INTS
+
+    # 3. Prefill r_cap scales with e_local/num_global (0.375 EP8 -> 0.750 EP4)
+    assert default_prefill_r_cap(4096, 8, e_local=32, num_global=256) == 12288
+    assert default_prefill_r_cap(4096, 8, e_local=64, num_global=256) == 24576
+
+    # 4. EP4 Exlr8RoutedExpertsWeights satisfies is_full_ep / is_ep8 and band_quantum=1 Elastic VMM contract
+    H, I = 256, 128
+    rt_ep4 = Exlr8RoutedExpertsWeights(
+        layer_index=1,
+        num_global_experts=256,
+        num_local_experts=64,
+        max_slots=58,
+        hidden=H,
+        inter=I,
+        local_inter=I,
+        local_halves=1,
+        topology_mode="ep",
+        ep_size=4,
+        tp_size=1,
+        ep_rank=0,
+        tp_rank=0,
+        local_experts=tuple(range(64)),
+        half_indices=((0,),) * 64,
+        bits=None,
+        up_slot_bytes=8 << 20,
+        down_slot_bytes=12 << 20,
+        w_up=torch.empty((58, 1), dtype=torch.uint8),
+        w_dn=torch.empty((58, 1), dtype=torch.uint8),
+        up_bits=None,
+        down_bits=None,
+        up_offsets=None,
+        down_offsets=None,
+        signs_in=torch.ones((H,), dtype=torch.int8),
+        signs_out=None,
+        up_su_block=None,
+        down_sv_block=None,
+        suh_up=None,
+        svh_up=torch.ones((64, I), dtype=torch.float16),
+        suh_dn=torch.ones((64, I), dtype=torch.float16),
+        svh_dn=torch.ones((64, H), dtype=torch.float16),
+        out_norm=torch.ones((64, H), dtype=torch.float32),
+        global_to_local=torch.tensor(list(range(64)) + [-1] * 192, dtype=torch.int32),
+        sharding_mode="ep",
+        codebook="mcg",
+        bits_up=2,
+        bits_dn=3,
+        host_w_up=torch.empty((64, 1), dtype=torch.uint8),
+        host_w_dn=torch.empty((64, 1), dtype=torch.uint8),
+        elastic_min_slots=24,
+        expert_to_slot=torch.full((64,), -1, dtype=torch.int32),
+        slot_to_expert=torch.full((58,), -1, dtype=torch.int32),
+        slot_stamp=torch.zeros((58,), dtype=torch.int64),
+        active_slots=torch.tensor([58], dtype=torch.int32),
+    )
+    assert rt_ep4.is_full_ep and rt_ep4.is_ep8
+    fake_weights = SimpleNamespace(
+        elastic_min_slots=24,
+        layers=(
+            SimpleNamespace(feed_forward=object()),
+            SimpleNamespace(
+                feed_forward=MoEFeedForwardWeights(
+                    router=None,
+                    router_bias=None,
+                    experts=rt_ep4,
+                    expert_output_norm=None,
+                    shared_up=None,
+                    shared_down=None,
+                    shared_output_norm=None,
+                )
+            ),
+        ),
+    )
+    contract = elastic_expert_cache_contract(fake_weights, validate_vmm_alignment=True)
+    assert contract is not None
+    assert contract["num_experts"] == 64
+    assert contract["max_slots"] == 58
+    assert contract["min_slots"] == 24
+    assert len(contract["bands"]) == 34
+
+    # 5. Ignition registry.resolve + planning.fit on 4x RTX PRO 6000 Blackwell (95.6 GiB) with HOT=58, MIN=24
+    mia_dir = tmp_path / "Ergo-1.1T-EXL3-4x-DGX-Sparks"
+    mia_dir.mkdir()
+    (mia_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "ergo",
+                "architectures": ["ErgoForCausalLM"],
+                "hidden_size": 8192,
+                "num_hidden_layers": 64,
+                "num_attention_heads": 64,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "num_dense_blocks": 1,
+                "first_dense_intermediate_size": 32768,
+                "moe_intermediate_size": 4096,
+                "shared_intermediate_size": 8192,
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+                "vocab_size": 262144,
+                "max_position_embeddings": 1048576,
+                "quantization_config": {
+                    "quant_method": "exl3",
+                    "codebook": "mcg",
+                    "bits_per_projection": {"up_proj": 2, "down_proj": 3},
+                },
+            }
+        )
+    )
+    (mia_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": 363_000_000_000}, "weight_map": {}})
+    )
+    monkeypatch.setenv("FLARE_ERGO_EXL3_HOT_SLOTS", "58")
+    monkeypatch.setenv("FLARE_ERGO_EXL3_MIN_SLOTS", "24")
+    resolved = registry.resolve(str(mia_dir), recipes=(ERGO_RECIPE,))
+    gpus_pandora = tuple(
+        planning.Gpu(i, "NVIDIA RTX PRO 6000 Blackwell Server Edition", f"GPU-{i:04d}", int(95.59 * (1 << 30)), int(94.4 * (1 << 30)), (12, 0))
+        for i in range(4)
+    )
+    params = replace(
+        ERGO_RECIPE.parameters,
+        max_concurrency=8,
+        speculation=replace(ERGO_RECIPE.parameters.speculation, draft_tokens=8),
+    )
+    plan_ep4 = planning.fit(ERGO_RECIPE, resolved.checkpoint, gpus_pandora, parameters=params, reserve_bytes=0)
+    assert plan_ep4.fits
+    assert plan_ep4.world_size == 4
+    # Routed floor = 63 * 24 * 20 MiB = 30.24 GiB/GPU + ~8.4 GiB non-expert/draft/expansion ~= 38.6 GiB/GPU
+    assert 35 << 30 < plan_ep4.weights_bytes < 45 << 30
+    assert plan_ep4.pages * 128 >= 2_500_000
+
+
 @pytest.mark.skipif(not HAS_EXLR8, reason="Set ERGO_EXLR8_MODEL_DIR to an EXLR8 checkpoint directory")
 def test_exlr8_manifest_k2_k3_hybrid_and_custom_mixed(tmp_path):
     assert is_exlr8_snapshot(EXLR8_ROOT)

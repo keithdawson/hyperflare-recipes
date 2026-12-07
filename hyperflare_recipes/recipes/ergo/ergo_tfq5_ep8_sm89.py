@@ -123,6 +123,22 @@ def _check_cu(res, label: str) -> None:
         raise RuntimeError(f"{label} failed with CUresult={status}")
 
 
+# Wide 64-expert-stride plan_buf layout matching ep8_prefill_stage_plan in ergo_tfq5_ep8_sm89.cu
+EP8_PLAN_BUF_INTS = 1536
+EP8_PLAN_PASS1_E2S_OFF = 512
+EP8_PLAN_PASS2_E2S_OFF = 576
+EP8_PLAN_FILL_SRC_OFF = 640
+EP8_PLAN_FILL_DST_OFF = 704
+EP8_PLAN_STAGE_A_SRC_OFF = 768
+EP8_PLAN_STAGE_A_DST_OFF = 832
+EP8_PLAN_STAGE_B_SRC_OFF = 896
+EP8_PLAN_STAGE_B_DST_OFF = 960
+EP8_PLAN_ALL_E2S_OFF = 1024
+EP8_PLAN_NUM_FILL_OFF = 1088
+EP8_PLAN_NUM_A_OFF = 1089
+EP8_PLAN_NUM_B_OFF = 1090
+
+
 def find_nvcc() -> str:
     candidates = []
     cuda_home = os.environ.get("CUDA_HOME")
@@ -131,6 +147,23 @@ def find_nvcc() -> str:
     which = shutil.which("nvcc")
     if which:
         candidates.append(Path(which))
+    try:
+        import importlib.util
+        import sysconfig
+
+        search_roots: list[Path] = []
+        spec = importlib.util.find_spec("nvidia")
+        if spec is not None and spec.submodule_search_locations:
+            search_roots.extend(Path(p) for p in spec.submodule_search_locations)
+        for key in ("platlib", "purelib"):
+            p = sysconfig.get_paths().get(key)
+            if p:
+                search_roots.append(Path(p) / "nvidia")
+        for root in search_roots:
+            candidates.append(root / "cu13" / "bin" / "nvcc")
+            candidates.append(root / "cuda_nvcc" / "bin" / "nvcc")
+    except Exception:
+        pass
     candidates.append(Path("/usr/local/cuda/bin/nvcc"))
     for cand in candidates:
         if cand.is_file() and os.access(cand, os.X_OK):
@@ -1587,9 +1620,9 @@ def _ergo_ep8_dyn_prefetch_plan_and_start_a_op(
         [
             ctypes.c_uint64(_ptr(host_w_packed)),
             ctypes.c_uint64(_ptr(vram_w_packed)),
-            ctypes.c_uint64(pbase + 576 * 4),
-            ctypes.c_uint64(pbase + 608 * 4),
-            ctypes.c_uint64(pbase + 768 * 4),
+            ctypes.c_uint64(pbase + EP8_PLAN_FILL_SRC_OFF * 4),
+            ctypes.c_uint64(pbase + EP8_PLAN_FILL_DST_OFF * 4),
+            ctypes.c_uint64(pbase + EP8_PLAN_NUM_FILL_OFF * 4),
             ctypes.c_uint64(u4_per_expert),
         ],
     )
@@ -1605,9 +1638,9 @@ def _ergo_ep8_dyn_prefetch_plan_and_start_a_op(
             [
                 ctypes.c_uint64(_ptr(host_w_packed)),
                 ctypes.c_uint64(_ptr(stage_buf)),
-                ctypes.c_uint64(pbase + 640 * 4),
-                ctypes.c_uint64(pbase + 672 * 4),
-                ctypes.c_uint64(pbase + 769 * 4),
+                ctypes.c_uint64(pbase + EP8_PLAN_STAGE_A_SRC_OFF * 4),
+                ctypes.c_uint64(pbase + EP8_PLAN_STAGE_A_DST_OFF * 4),
+                ctypes.c_uint64(pbase + EP8_PLAN_NUM_A_OFF * 4),
                 ctypes.c_uint64(u4_per_expert),
             ],
         )
@@ -1650,9 +1683,9 @@ def _ergo_ep8_dyn_prefetch_start_b_op(
         [
             ctypes.c_uint64(_ptr(host_w_packed)),
             ctypes.c_uint64(_ptr(stage_buf)),
-            ctypes.c_uint64(pbase + 704 * 4),
-            ctypes.c_uint64(pbase + 736 * 4),
-            ctypes.c_uint64(pbase + 770 * 4),
+            ctypes.c_uint64(pbase + EP8_PLAN_STAGE_B_SRC_OFF * 4),
+            ctypes.c_uint64(pbase + EP8_PLAN_STAGE_B_DST_OFF * 4),
+            ctypes.c_uint64(pbase + EP8_PLAN_NUM_B_OFF * 4),
             ctypes.c_uint64(int(u4_per_expert)),
         ],
     )
@@ -2707,7 +2740,7 @@ class PreparedTfq5Ep8RoutedExperts:
         """Plan dynamic LRU and H2D-copy ALL cold experts into stage_buf in Window A (zero P2P overlap)."""
         ex = self.experts
         stage_cap = self._dyn_stage_cap(stage_buf)
-        plan_buf = torch.empty((1024,), dtype=torch.int32, device=self.device)
+        plan_buf = torch.empty((EP8_PLAN_BUF_INTS,), dtype=torch.int32, device=self.device)
         tok = torch.empty((1,), dtype=torch.int32, device=self.device)
         _ergo_ep8_dyn_prefetch_plan_and_start_a_op(
             dep,
@@ -2764,7 +2797,7 @@ class PreparedTfq5Ep8RoutedExperts:
         ex = self.experts
         E_l = int(ex.num_local_experts)
         stage_cap = self._dyn_stage_cap(stage_buf)
-        stage_all_e2s = dyn_plan_buf[800 : 800 + E_l]
+        stage_all_e2s = dyn_plan_buf[EP8_PLAN_ALL_E2S_OFF : EP8_PLAN_ALL_E2S_OFF + E_l]
         d2d_scratch = [
             torch.empty((E_l,), dtype=torch.int32, device=self.device),
             torch.empty((E_l,), dtype=torch.int32, device=self.device),
@@ -2808,7 +2841,7 @@ class PreparedTfq5Ep8RoutedExperts:
         E_g = int(ex.num_global_experts)
         S = int(ex.max_slots)
         stage_cap = self._dyn_stage_cap(stage_buf)
-        all_e2s = dyn_plan_buf[800 : 800 + E_l]
+        all_e2s = dyn_plan_buf[EP8_PLAN_ALL_E2S_OFF : EP8_PLAN_ALL_E2S_OFF + E_l]
         if accum_freq:
             self.accum_prefill_freq(ids, valid_tokens, reset=False)
         out = torch.empty((self.max_tokens, ex.hidden), dtype=torch.bfloat16, device=self.device)
@@ -2830,7 +2863,7 @@ class PreparedTfq5Ep8RoutedExperts:
         ex = self.experts
         stage_cap = self._dyn_stage_cap(stage_buf)
         half_a = self._dyn_half_a_cap(stage_buf)
-        plan_buf = torch.empty((1024,), dtype=torch.int32, device=self.device)
+        plan_buf = torch.empty((EP8_PLAN_BUF_INTS,), dtype=torch.int32, device=self.device)
         tok = torch.empty((1,), dtype=torch.int32, device=self.device)
         _ergo_ep8_dyn_prefetch_plan_and_start_a_op(
             dep,
@@ -2908,7 +2941,7 @@ class PreparedTfq5Ep8RoutedExperts:
             E_g = int(ex.num_global_experts)
             S = int(ex.max_slots)
             pass1_g2l = dyn_plan_buf[:E_g]
-            pass1_e2s = dyn_plan_buf[512 : 512 + E_l]
+            pass1_e2s = dyn_plan_buf[EP8_PLAN_PASS1_E2S_OFF : EP8_PLAN_PASS1_E2S_OFF + E_l]
             scratch_hot = self._alloc_prefill_scratch(E_l)
             _ergo_ep8_prefill_pass_op(
                 hidden, ids, weights, valid_tokens, pass1_g2l, pass1_e2s,
@@ -2951,7 +2984,7 @@ class PreparedTfq5Ep8RoutedExperts:
             S = int(ex.max_slots)
             stage_cap = self._dyn_stage_cap(stage_buf)
             pass2_g2l = dyn_plan_buf[256 : 256 + E_g]
-            pass2_e2s = dyn_plan_buf[544 : 544 + E_l]
+            pass2_e2s = dyn_plan_buf[EP8_PLAN_PASS2_E2S_OFF : EP8_PLAN_PASS2_E2S_OFF + E_l]
             scratch_cold = self._alloc_prefill_scratch(E_l)
             # pass2_e2s uses slot <= -2 -> stage_buf AND slot == -1 -> host_w_packed (Elastic-safe!)
             _ergo_ep8_prefill_pass_op(
@@ -2996,7 +3029,7 @@ class PreparedTfq5Ep8RoutedExperts:
             S = int(ex.max_slots)
             stage_cap = self._dyn_stage_cap(stage_buf)
             pass2_g2l = dyn_plan_buf[256 : 256 + E_g]
-            pass2_e2s = dyn_plan_buf[544 : 544 + E_l]
+            pass2_e2s = dyn_plan_buf[EP8_PLAN_PASS2_E2S_OFF : EP8_PLAN_PASS2_E2S_OFF + E_l]
             scratch_cold = self._alloc_prefill_scratch(E_l)
             _ergo_ep8_prefill_pass2_start_op(
                 hidden, ids, weights, valid_tokens, pass2_g2l, pass2_e2s,
@@ -3152,8 +3185,8 @@ class PreparedTfq5Ep8RoutedExperts:
             stage_cap = self._dyn_stage_cap(stage_buf)
             pass1_g2l = dyn_plan_buf[:E_g]
             pass2_g2l = dyn_plan_buf[256 : 256 + E_g]
-            pass1_e2s = dyn_plan_buf[512 : 512 + E_l]
-            pass2_e2s = dyn_plan_buf[544 : 544 + E_l]
+            pass1_e2s = dyn_plan_buf[EP8_PLAN_PASS1_E2S_OFF : EP8_PLAN_PASS1_E2S_OFF + E_l]
+            pass2_e2s = dyn_plan_buf[EP8_PLAN_PASS2_E2S_OFF : EP8_PLAN_PASS2_E2S_OFF + E_l]
 
             routed_hot = torch.empty((self.max_tokens, ex.hidden), dtype=torch.bfloat16, device=self.device)
             scratch_hot = self._alloc_prefill_scratch(E_l)

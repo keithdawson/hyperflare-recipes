@@ -619,7 +619,9 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
 
             identity_payload["exl3_stage_bytes"] = int(weights.ep8_stage_buf.nbytes) if weights.ep8_stage_buf is not None else 0
             identity_payload["exl3_dynamic_stage_slots"] = resolve_exl3_stage_slots(
-                min_slots=int(weights.elastic_min_slots or 12)
+                num_local_experts=int(first_ex.num_local_experts) if exl3_layers else 32,
+                max_slots=int(first_ex.max_slots) if exl3_layers else 30,
+                min_slots=int(weights.elastic_min_slots or 12),
             )
             identity_payload["exlr8_prefill_acc"] = os.getenv("FLARE_ERGO_EXLR8_PREFILL_ACC", "f32acc")
             identity_payload["exlr8_decode_mode"] = os.getenv("FLARE_ERGO_EXLR8_DECODE_MODE", "auto")
