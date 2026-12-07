@@ -162,7 +162,9 @@ class ModelWeights:
         if self.cpu_mailbox_region is not None:
             self.cpu_mailbox_region.host_view.zero_()
         if self.cpu_hot_masks_region is not None:
-            self.cpu_hot_masks_region.host_view.fill_(0xFF)
+            # Bytes [0..2048): peer hot bitmasks (0xFF); bytes [2048..4096): force_cold bitmasks (0x00)
+            self.cpu_hot_masks_region.host_view[:2048].fill_(0xFF)
+            self.cpu_hot_masks_region.host_view[2048:].zero_()
         for layer in self.layers:
             ffn = layer.feed_forward
             if isinstance(ffn, MoEFeedForwardWeights) and isinstance(
@@ -585,7 +587,8 @@ class ModelWeights:
             cpu_hot_masks_region = core_storage.host_allocate(
                 "ergo_cpu_moe_hot_masks", (4096,), torch.uint8
             )
-            cpu_hot_masks_region.host_view.fill_(0xFF)
+            cpu_hot_masks_region.host_view[:2048].fill_(0xFF)
+            cpu_hot_masks_region.host_view[2048:].zero_()
             cpu_hot_masks = cpu_hot_masks_region.device_view
             cpu_seq_dev = persistent_zeros((1,), dtype=torch.int64, device=dev)
             cpu_cold_meta = persistent_zeros((8,), dtype=torch.int32, device=dev)

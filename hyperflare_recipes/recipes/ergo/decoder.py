@@ -956,8 +956,9 @@ class PreparedDecoder:
                         max_slots=int(ex_w.max_slots),
                         min_slots=el_min,
                     )
-                    self._exl3_dynamic_stage_bytes = st_slots * (int(ex_w.up_slot_bytes) + int(ex_w.down_slot_bytes))
-                    break
+                    layer_stage_bytes = st_slots * (int(ex_w.up_slot_bytes) + int(ex_w.down_slot_bytes))
+                    if layer_stage_bytes > self._exl3_dynamic_stage_bytes:
+                        self._exl3_dynamic_stage_bytes = layer_stage_bytes
 
         self.scoring = (
             None

@@ -54,7 +54,9 @@ def elastic_expert_cache_contract(weights, *, validate_vmm_alignment: bool = Tru
     if min_slots is None:
         return None
     layers: list[int] = []
-    geometry: tuple[int, int, int, int, int] | None = None
+    common_geom: tuple[int, int, int] | None = None  # (num_experts, max_slots, band_slots)
+    per_layer_w13: dict[int, int] = {}
+    per_layer_w2: dict[int, int] = {}
     for layer_index, layer in enumerate(weights.layers):
         ffn = layer.feed_forward
         if not isinstance(ffn, MoEFeedForwardWeights):
@@ -67,23 +69,36 @@ def elastic_expert_cache_contract(weights, *, validate_vmm_alignment: bool = Tru
             is_ep2tp4 = isinstance(ex, Tfq5Ep2Tp4RoutedExpertsWeights)
             n_exp = int(ex.num_local_experts) if (is_ep8 or is_ep2tp4) else int(ex.num_experts)
             b_quantum = 1 if is_ep8 else (4 if is_ep2tp4 else ELASTIC_BAND_QUANTUM_TP8)
-            layer_geom = (n_exp, int(ex.max_slots), int(ex.vram_w_packed[0].nbytes), 0, b_quantum)
+            layer_common = (n_exp, int(ex.max_slots), b_quantum)
+            w13_sb, w2_sb = int(ex.vram_w_packed[0].nbytes), 0
         elif isinstance(ex, Exlr8RoutedExpertsWeights):
             if ex.host_w_up is None or ex.host_w_dn is None:
                 raise ValueError(f"Elastic EXLR8 layer {layer_index} requires MappedHost host_w_up/host_w_dn")
             n_exp = int(ex.num_local_experts)
             b_quantum = 1 if ex.is_ep8 else (4 if ex.is_ep2tp4 else ELASTIC_BAND_QUANTUM_TP8)
-            layer_geom = (n_exp, int(ex.max_slots), int(ex.up_slot_bytes), int(ex.down_slot_bytes), b_quantum)
+            layer_common = (n_exp, int(ex.max_slots), b_quantum)
+            w13_sb, w2_sb = int(ex.up_slot_bytes), int(ex.down_slot_bytes)
         else:
             continue
-        if geometry is None:
-            geometry = layer_geom
-        elif layer_geom != geometry:
-            raise ValueError(f"Elastic layer {layer_index} geometry {layer_geom} != {geometry}")
+        if common_geom is None:
+            common_geom = layer_common
+        elif layer_common != common_geom:
+            raise ValueError(f"Elastic layer {layer_index} common geometry {layer_common} != {common_geom}")
         layers.append(layer_index)
-    if geometry is None:
+        per_layer_w13[layer_index] = w13_sb
+        per_layer_w2[layer_index] = w2_sb
+    if common_geom is None:
         raise ValueError("Elastic expert cache requires at least one TFQ5 or EXLR8 routed MoE layer")
-    num_experts, max_slots, w13_slot_bytes, w2_slot_bytes, band_slots = geometry
+    num_experts, max_slots, band_slots = common_geom
+    # Baseline slot bytes = most frequent value across layers (keeps overrides minimal, e.g. only Layer 5).
+    from collections import Counter
+
+    w13_slot_bytes = Counter(per_layer_w13.values()).most_common(1)[0][0]
+    w2_slot_bytes = Counter(per_layer_w2.values()).most_common(1)[0][0]
+    layer_w13_overrides = {str(li): sb for li, sb in per_layer_w13.items() if sb != w13_slot_bytes}
+    layer_w2_overrides = {str(li): sb for li, sb in per_layer_w2.items() if sb != w2_slot_bytes}
+    if any((sb == 0) != (w2_slot_bytes == 0) for sb in per_layer_w2.values()):
+        raise ValueError("Elastic layers cannot mix single-tensor (w2==0) and dual-tensor (w2>0) layouts")
     bands = elastic_expert_bands(
         num_experts=num_experts,
         min_slots=int(min_slots),
@@ -91,7 +106,7 @@ def elastic_expert_cache_contract(weights, *, validate_vmm_alignment: bool = Tru
         band_slots=band_slots,
     )
     if validate_vmm_alignment:
-        for sb in (w13_slot_bytes, w2_slot_bytes):
+        for sb in set(per_layer_w13.values()) | set(per_layer_w2.values()):
             if sb == 0:
                 continue
             if (int(min_slots) * sb) % CUDA_VMM_GRANULARITY_BYTES != 0:
@@ -100,7 +115,7 @@ def elastic_expert_cache_contract(weights, *, validate_vmm_alignment: bool = Tru
                 band_bytes = (band["slot_end"] - band["slot_start"]) * sb
                 if band_bytes % CUDA_VMM_GRANULARITY_BYTES != 0:
                     raise ValueError(f"Elastic band {band['band_id']} bytes ({band_bytes}) must be 2 MiB-aligned")
-    return {
+    out = {
         "num_experts": num_experts,
         "min_slots": int(min_slots),
         "max_slots": max_slots,
@@ -109,6 +124,11 @@ def elastic_expert_cache_contract(weights, *, validate_vmm_alignment: bool = Tru
         "bands": bands,
         "layers": layers,
     }
+    if layer_w13_overrides:
+        out["layer_w13_bytes_per_slot"] = layer_w13_overrides
+    if layer_w2_overrides:
+        out["layer_w2_bytes_per_slot"] = layer_w2_overrides
+    return out
 
 
 def register_elastic_expert_buffers(buffers: dict, weights) -> None:

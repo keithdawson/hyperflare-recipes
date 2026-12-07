@@ -1967,8 +1967,8 @@ def load_exl3_mcg_layer_experts(
     dev = torch.device(device)
     quant = config.quantization or {}
     bpp = quant.get("bits_per_projection") or {}
-    bits_up = int(bpp.get("up_proj", 2))
-    bits_dn = int(bpp.get("down_proj", 3))
+    cfg_bits_up = int(bpp.get("up_proj", 2))
+    cfg_bits_dn = int(bpp.get("down_proj", 3))
     hidden = int(config.hidden)
     inter = int(config.moe_intermediate_size)
     num_global = int(config.num_experts)
@@ -1982,12 +1982,36 @@ def load_exl3_mcg_layer_experts(
     local_halves = inter // EXLR8_HADAMARD_BLOCK
     h_blocks = hidden // EXLR8_HADAMARD_BLOCK
 
-    up_slot_bytes = (inter * hidden * bits_up) // 8
-    down_slot_bytes = (hidden * inter * bits_dn) // 8
-
     exp_path = Path(snapshot) / f"model-experts-{layer_index:02d}.safetensors"
     if not exp_path.is_file():
         raise FileNotFoundError(f"missing Mia-AiLab EXL3 expert shard: {exp_path}")
+
+    # Infer actual per-layer bitwidth from the shard's trellis tensors so individually upgraded layers
+    # (e.g. Layer 5 up_proj re-quantized from 2 bpw -> 4 bpw) load seamlessly without changing config.json.
+    with safe_open(str(exp_path), framework="numpy") as f_meta:
+        pfx0 = f"model.layers.{layer_index}.mlp.experts.{local_experts[0]}"
+        u_shape0 = f_meta.get_slice(f"{pfx0}.up_proj.trellis").get_shape()
+        d_shape0 = f_meta.get_slice(f"{pfx0}.down_proj.trellis").get_shape()
+        if len(u_shape0) != 3 or u_shape0[2] % 16 != 0:
+            raise ValueError(f"layer {layer_index}: unexpected up_proj.trellis shape {u_shape0}")
+        if len(d_shape0) != 3 or d_shape0[2] % 16 != 0:
+            raise ValueError(f"layer {layer_index}: unexpected down_proj.trellis shape {d_shape0}")
+        bits_up = int(u_shape0[2]) // 16
+        bits_dn = int(d_shape0[2]) // 16
+        if bits_up not in (2, 3, 4) or bits_dn not in (2, 3, 4):
+            raise ValueError(
+                f"layer {layer_index}: EXL3 mcg supports bits in {{2,3,4}}, got up={bits_up} down={bits_dn}"
+            )
+
+    up_slot_bytes = (inter * hidden * bits_up) // 8
+    down_slot_bytes = (hidden * inter * bits_dn) // 8
+    if ep_rank == 0 and (bits_up != cfg_bits_up or bits_dn != cfg_bits_dn):
+        print(
+            f"[ergo-exl3] Layer {layer_index}: per-layer bitwidth override detected from shard "
+            f"(up={bits_up} bpw [{up_slot_bytes >> 20} MiB/slot], down={bits_dn} bpw [{down_slot_bytes >> 20} MiB/slot]; "
+            f"config default was up={cfg_bits_up}, down={cfg_bits_dn})",
+            flush=True,
+        )
 
     raw_up_np = np.empty((e_local, up_slot_bytes), dtype=np.uint8)
     raw_dn_np = np.empty((e_local, down_slot_bytes), dtype=np.uint8)

@@ -276,3 +276,81 @@ def test_contract_exports_freq_table_as_helios_safe_uint8_c0():
     assert bufs["elastic.L1.pinned_mask"].dtype == torch.int64
     assert bufs["ergo.route_log_counts"].dtype == torch.int32
     assert bufs["ergo.cpu_moe_sensitivity"].dtype == torch.float32
+
+
+def test_elastic_contract_supports_per_layer_k4_slot_bytes_override():
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.ergo.contract import elastic_expert_cache_contract
+    from hyperflare_recipes.recipes.ergo.weights import MoEFeedForwardWeights
+
+    def _make_layer(layer_idx: int, up_sb: int, dn_sb: int, bits_up: int):
+        ex = Exlr8RoutedExpertsWeights(
+            layer_index=layer_idx,
+            num_global_experts=256,
+            num_local_experts=64,
+            max_slots=48,
+            hidden=8192,
+            inter=4096,
+            local_inter=4096,
+            local_halves=32,
+            topology_mode="ep8",
+            ep_size=4,
+            tp_size=1,
+            ep_rank=0,
+            tp_rank=0,
+            local_experts=tuple(range(64)),
+            half_indices=((0,),) * 64,
+            bits=bits_up,
+            bits_up=bits_up,
+            bits_dn=3,
+            up_slot_bytes=up_sb,
+            down_slot_bytes=dn_sb,
+            w_up=torch.zeros((1,), dtype=torch.uint8),
+            w_dn=torch.zeros((1,), dtype=torch.uint8),
+            up_bits=None,
+            down_bits=None,
+            up_offsets=None,
+            down_offsets=None,
+            signs_in=None,
+            signs_out=None,
+            up_su_block=None,
+            down_sv_block=None,
+            suh_up=None,
+            svh_up=torch.zeros((1,), dtype=torch.float16),
+            suh_dn=torch.zeros((1,), dtype=torch.float16),
+            svh_dn=torch.zeros((1,), dtype=torch.float16),
+            out_norm=torch.zeros((1,), dtype=torch.float32),
+            global_to_local=torch.arange(256, dtype=torch.int32),
+            elastic_min_slots=36,
+            host_w_up=torch.zeros((1,), dtype=torch.uint8),
+            host_w_dn=torch.zeros((1,), dtype=torch.uint8),
+            expert_to_slot=torch.zeros((64,), dtype=torch.int32),
+            slot_to_expert=torch.zeros((48,), dtype=torch.int32),
+            slot_stamp=torch.zeros((48,), dtype=torch.int64),
+            active_slots=torch.tensor([48], dtype=torch.int32),
+        )
+        return SimpleNamespace(
+            feed_forward=MoEFeedForwardWeights(
+                router=torch.zeros((1,), dtype=torch.float32),
+                router_bias=None,
+                experts=ex,
+                expert_output_norm=None,
+                shared_up=None,
+                shared_down=None,
+                shared_output_norm=None,
+            )
+        )
+
+    w13_k2 = 8 << 20
+    w13_k4 = 16 << 20
+    w2_k3 = 12 << 20
+    layers = [SimpleNamespace(feed_forward=SimpleNamespace())]
+    for li in range(1, 7):
+        layers.append(_make_layer(li, w13_k4 if li == 5 else w13_k2, w2_k3, 4 if li == 5 else 2))
+    fake_weights = SimpleNamespace(elastic_min_slots=36, layers=tuple(layers))
+    c = elastic_expert_cache_contract(fake_weights, validate_vmm_alignment=True)
+    assert c["w13_bytes_per_slot"] == w13_k2
+    assert c["w2_bytes_per_slot"] == w2_k3
+    assert c["layer_w13_bytes_per_slot"] == {"5": w13_k4}
+    assert "layer_w2_bytes_per_slot" not in c
+
