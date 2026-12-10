@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: Apache-2.0
+# Offline Docker Compose deployment for Pandora Hybrid GPU (4x RTX PRO 6000 SM120) + Dual-Socket EPYC 9655 CPU MoE.
+#
+# Host prerequisites before `docker compose up -d` (see deploy/README_DEPLOY_PANDORA.md §3):
+#   1. Load offline image: `docker load -i deploy/rockylinux-9.6.tar` (or set PANDORA_BASE_IMAGE=flare:v0.6.2)
+#   2. Mount tmpfs at /srv/ergo_cpu_moe (NEVER disk-backed XFS for GPU pin_user_pages!):
+#        sudo mkdir -p /srv/ergo_cpu_moe
+#        sudo mount -t tmpfs -o size=256m,mode=1770 tmpfs /srv/ergo_cpu_moe
+#   3. Optional: copy prior_work_pin_v1.json / ergo_sensitivity_v1.json into /srv/ergo_cpu_moe and uncomment below.
+#   4. Cold-expert weights: default Amazon MXFP4 (MXFP4_DIR). To compute cold experts from the same Mia EXL3
+#      files the GPUs use, set CPU_MOE_FORMAT=exl3 and CPU_MOE_WEIGHTS_DIR=<Mia dir with model-experts-NN>.
+services:
+  ergo-cpu-moe:
+    image: ${PANDORA_BASE_IMAGE:-rockylinux/rockylinux:9.6}
+    container_name: ergo-cpu-moe
+    ipc: host
+    cpuset: "8-191"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    cap_add:
+      - IPC_LOCK
+      - SYS_NICE
+    environment:
+      FLARE_ERGO_CPU_MOE_REQUIRE_TMPFS: "1"
+    volumes:
+      - /srv/ergo_cpu_moe:/srv/ergo_cpu_moe
+      - ${CPU_MOE_WEIGHTS_DIR:-${MXFP4_DIR:-/data/Ergo-MXFP4}}:/weights/cpu:ro
+      - ${PANDORA_BUNDLE_DIR:-/opt/pandora-ep4-cpu-moe}/built/ergo-cpu-moe:/usr/local/bin/ergo-cpu-moe:ro
+    command:
+      - /usr/local/bin/ergo-cpu-moe
+      - --weights
+      - /weights/cpu
+      - --format
+      - ${CPU_MOE_FORMAT:-mxfp4}
+      - --shm-dir
+      - /srv/ergo_cpu_moe
+      - --world-size
+      - "4"
+      - --layers
+      - "63"
+      - --numa0-cpus
+      - "8-95"
+      - --numa1-cpus
+      - "96-191"
+      - --idle-spin-us
+      - "20000"
+      - --io-threads
+      - "16"
+      - --require-tmpfs
+      - --require-mlock
+    restart: unless-stopped
+
+  flare-ergo:
+    image: ${FLARE_IMAGE:-flare:v0.6.2}
+    container_name: flare-ergo
+    depends_on:
+      - ergo-cpu-moe
+    ipc: host
+    cpuset: "0-7"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    cap_add:
+      - IPC_LOCK
+      - SYS_NICE
+    environment:
+      CUDA_DEVICE_ORDER: "PCI_BUS_ID"
+      CUDA_VISIBLE_DEVICES: "${BLACKWELL_UUIDS:-0,1,2,3}"
+      CUDA_DISABLE_JIT: "1"
+      FLARE_MAPPED_HOST_HUGETLB: "1"
+      FLARE_ERGO_CPU_MOE_SHM_DIR: "/srv/ergo_cpu_moe"
+      FLARE_ERGO_CPU_MOE_WORLD_SIZE: "4"
+      FLARE_ERGO_CPU_MOE_TIMEOUT_MS: "250"
+      FLARE_ERGO_CPU_MOE_REQUIRE_ATTACH: "1"
+      FLARE_ERGO_CPU_MOE_REQUIRE_TMPFS: "1"
+      FLARE_ERGO_CPU_MOE_OVERFLOW: "${FLARE_ERGO_CPU_MOE_OVERFLOW:-0}"
+      FLARE_ERGO_CPU_MOE_OVERFLOW_MAX: "${FLARE_ERGO_CPU_MOE_OVERFLOW_MAX:-4}"
+      # Default OFF when using patched 4-bit EXL3 Layer 5 shard (beats MXFP4 on up_proj with 0 CPU latency).
+      # Set FLARE_ERGO_CPU_MOE_FORCE_COLD=5:206 ONLY if serving stock unpatched 2-bit Mia Layer 5.
+      FLARE_ERGO_CPU_MOE_FORCE_COLD: "${FLARE_ERGO_CPU_MOE_FORCE_COLD:-}"
+      # Optional runtime JSONs (uncomment AFTER copying into /srv/ergo_cpu_moe):
+      # FLARE_ERGO_EXL3_PIN_FILE: "/srv/ergo_cpu_moe/prior_work_pin_v1.json"
+      # FLARE_ERGO_CPU_MOE_SENSITIVITY_FILE: "/srv/ergo_cpu_moe/ergo_sensitivity_v1.json"
+      # FLARE_ERGO_ROUTE_LOG: "/srv/ergo_cpu_moe/pandora_route_log.json"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0", "1", "2", "3"]
+              capabilities: [gpu]
+    volumes:
+      - /srv/ergo_cpu_moe:/srv/ergo_cpu_moe
+      - /dev/hugepages:/dev/hugepages
+      - ${CORE_DIR:-/data/ergo-exl3.core}:/models:ro
+      - ${PANDORA_BUNDLE_DIR:-/opt/pandora-ep4-cpu-moe}/built/flare:/usr/local/bin/flare:ro
+      # R2-P2-4: Mount host publisher keys & trust store for local development cores (both root and UID 10001).
+      - ${FLARE_CONFIG_DIR:-/root/.config/flare}:/root/.config/flare:ro
+      - ${FLARE_CONFIG_DIR:-/root/.config/flare}:/home/flare/.config/flare:ro
+    ports:
+      - "8000:8000"
+    # R2-P0-1 + R2-P2-3: Uses `flare run` with `--host 0.0.0.0 --port 8000` and conservative 192G default
+    # prefix-cache (safe on NUMA 0 without numactl; raise to 384G when using host `load_and_run.sh` + numactl --preferred=1).
+    command:
+      - /usr/local/bin/flare
+      - run
+      - /models/${CORE_FILE:-model.safetensors}
+      - --gpus
+      - "0,1,2,3"
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8000"
+      - --prefix-cache-memory
+      - "${PREFIX_CACHE_MEMORY:-192G}"
+    restart: unless-stopped

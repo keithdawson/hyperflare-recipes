@@ -1,0 +1,40 @@
+[L05-K3] layout: header=239536 B, data=6455035904 B, file=6455275448 B
+[L05-K3]   1/256 | E000 err_vs_BF16=0.13401 (g=0.943) | mean=0.13401 max=0.13401 | session=2s
+[L05-K3]   2/256 | E001 err_vs_BF16=0.13342 (g=0.946) | mean=0.13371 max=0.13401 | session=4s
+[L05-K3]   8/256 | E007 err_vs_BF16=0.13366 (g=0.938) | mean=0.13391 max=0.13577 | session=15s
+[L05-K3]  16/256 | E015 err_vs_BF16=0.13339 (g=0.939) | mean=0.13406 max=0.13659 | session=31s
+[L05-K3]  24/256 | E023 err_vs_BF16=0.13417 (g=0.928) | mean=0.13417 max=0.13659 | session=46s
+[L05-K3]  32/256 | E031 err_vs_BF16=0.13566 (g=0.899) | mean=0.13417 max=0.13659 | session=61s
+[L05-K3]  40/256 | E039 err_vs_BF16=0.13345 (g=0.949) | mean=0.13406 max=0.13659 | session=76s
+[L05-K3]  48/256 | E047 err_vs_BF16=0.13338 (g=0.941) | mean=0.13418 max=0.13659 | session=91s
+[L05-K3]  56/256 | E055 err_vs_BF16=0.13380 (g=0.943) | mean=0.13417 max=0.13659 | session=106s
+[L05-K3]  64/256 | E063 err_vs_BF16=0.13445 (g=0.916) | mean=0.13423 max=0.13659 | session=121s
+[L05-K3]  72/256 | E071 err_vs_BF16=0.13634 (g=0.915) | mean=0.13430 max=0.13745 | session=136s
+[L05-K3]  80/256 | E079 err_vs_BF16=0.13345 (g=0.941) | mean=0.13435 max=0.13745 | session=151s
+[L05-K3]  88/256 | E087 err_vs_BF16=0.13372 (g=0.933) | mean=0.13434 max=0.13745 | session=166s
+[L05-K3]  96/256 | E095 err_vs_BF16=0.13348 (g=0.935) | mean=0.13431 max=0.13745 | session=182s
+[L05-K3] 104/256 | E103 err_vs_BF16=0.13584 (g=0.897) | mean=0.13435 max=0.13745 | session=197s
+[L05-K3] 112/256 | E111 err_vs_BF16=0.13377 (g=0.950) | mean=0.13436 max=0.13750 | session=212s
+[L05-K3] 120/256 | E119 err_vs_BF16=0.13475 (g=0.913) | mean=0.13433 max=0.13750 | session=227s
+[L05-K3] 128/256 | E127 err_vs_BF16=0.13332 (g=0.945) | mean=0.13435 max=0.13750 | session=242s
+[L05-K3] 136/256 | E135 err_vs_BF16=0.13353 (g=0.951) | mean=0.13434 max=0.13750 | session=257s
+[L05-K3] 144/256 | E143 err_vs_BF16=0.13613 (g=0.896) | mean=0.13433 max=0.13750 | session=273s
+[L05-K3] 152/256 | E151 err_vs_BF16=0.13332 (g=0.946) | mean=0.13431 max=0.13750 | session=288s
+[L05-K3] 160/256 | E159 err_vs_BF16=0.13386 (g=0.945) | mean=0.13429 max=0.13750 | session=303s
+[L05-K3] 168/256 | E167 err_vs_BF16=0.13383 (g=0.933) | mean=0.13434 max=0.13750 | session=318s
+[L05-K3] 176/256 | E175 err_vs_BF16=0.13460 (g=0.946) | mean=0.13434 max=0.13750 | session=333s
+[L05-K3] 184/256 | E183 err_vs_BF16=0.13351 (g=0.944) | mean=0.13433 max=0.13750 | session=349s
+[L05-K3] 192/256 | E191 err_vs_BF16=0.13599 (g=0.866) | mean=0.13435 max=0.13750 | session=364s
+[L05-K3] 200/256 | E199 err_vs_BF16=0.13477 (g=0.924) | mean=0.13434 max=0.13750 | session=379s
+[L05-K3] 207/256 | E206 err_vs_BF16=0.13155 (g=0.892) | mean=0.13433 max=0.13750 | session=392s
+[L05-K3] 208/256 | E207 err_vs_BF16=0.13340 (g=0.944) | mean=0.13432 max=0.13750 | session=394s
+[L05-K3] 216/256 | E215 err_vs_BF16=0.13346 (g=0.945) | mean=0.13432 max=0.13750 | session=409s
+[L05-K3] 224/256 | E223 err_vs_BF16=0.13372 (g=0.937) | mean=0.13431 max=0.13750 | session=425s
+[L05-K3] 232/256 | E231 err_vs_BF16=0.13348 (g=0.949) | mean=0.13432 max=0.13750 | session=440s
+[L05-K3] 240/256 | E239 err_vs_BF16=0.13341 (g=0.939) | mean=0.13430 max=0.13750 | session=455s
+[L05-K3] 248/256 | E247 err_vs_BF16=0.13479 (g=0.923) | mean=0.13430 max=0.13750 | session=470s
+[L05-K3] 256/256 | E255 err_vs_BF16=0.13368 (g=0.942) | mean=0.13428 max=0.13750 | session=486s
+[L05-K3] hashing D:\AI-projects\flare_stage_tmp\pandora-ep4-cpu-moe\patched_exl3_k3\model-experts-05.safetensors ...
+[L05-K3] DONE! D:\AI-projects\flare_stage_tmp\pandora-ep4-cpu-moe\patched_exl3_k3\model-experts-05.safetensors (6455275448 B, sha256=09d50c36be5edf2dc3face27d0b0ec22bbaa881aa096b16e9e9498802e61114b) | 256-expert err_vs_BF16: mean=0.13428, max=0.13750 (E109), L05/E206=0.13155 | quantize runtime 490s
+[L05-K3] report -> D:\AI-projects\flare_stage_tmp\pandora-ep4-cpu-moe\patched_exl3_k3\quant_report.json
+L05_EXL3_K3_REQUANT_OK
